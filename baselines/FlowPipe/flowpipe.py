@@ -116,6 +116,7 @@ class FlowPipe:
         )
         evaluator.set_evaluate_std_test(False)
         isolate_training_data(evaluator)
+        evaluator.diagnostics_path = os.path.join(self.output_dir, "search_events.jsonl")
         if self.fast_train:
             evaluator.set_fast_mode(True)
         return evaluator
@@ -199,6 +200,7 @@ class FlowPipe:
                             "target_seen_in_pretraining": self.data_name in source_provenance.get("training_tasks", [])}
         agent.set_context(context)
         agent.model.train()
+        print("[FlowPipe] Sampling uses masked Categorical logits; finetune epsilon fields are inactive.", flush=True)
         trainer = FlowPipeTrainer(
             agent, [(env, context)], output_dir=self.output_dir, combos_per_epoch=1,
             trajectories_per_combo=self.trajectories_per_epoch,
@@ -236,9 +238,9 @@ class FlowPipe:
                 'success': trajectory.get('success', False),
                 'fitness': trajectory.get('fitness'), 'metrics': trajectory.get('metrics', {}),
                 'error_messages': trajectory.get('error_messages', []),
+                'pipeline_hash': env.current_pipeline().hash(),
+                'action_entropies': trajectory.get('action_entropies', []),
             })
-        if not candidates:
-            raise RuntimeError('FlowPipe task training produced no complete trajectory: ' + str(budget_error))
         diagnostics = []
         for item in candidates:
             report = check_pipeline(item['pipeline'], ctx)
@@ -253,7 +255,8 @@ class FlowPipe:
                            'training_history': trainer.history, 'budget_error': budget_error,
                            'candidates': diagnostics},
                           handle, indent=2, default=str)
-            raise RuntimeError('FlowPipe produced no legal, successfully evaluated candidate; see flowpipe_log.json')
+            raise RuntimeError('FlowPipe produced no legal, successfully evaluated candidate; see flowpipe_log.json'
+                               + (f'; {budget_error}' if budget_error else ''))
         best = max(eligible, key=lambda item: item["fitness"])
         pipeline: Pipeline = best["pipeline"]
         report = check_pipeline(pipeline, ctx)
@@ -270,6 +273,7 @@ class FlowPipe:
                 "reward_mapping": "reciprocal_error_scale_1_or_bounded_score",
                 "training_history": trainer.history,
                 "optimizer_updates": trainer.optimizer_updates,
+                "search_diagnostics": getattr(evaluator, "diagnostic_counts", {}),
                 "budget_error": budget_error,
                 "llama_model_path": self.llama_model_path,
                 "llm_name": self.llm_name,

@@ -6,9 +6,9 @@ Mirrors the structure of :class:`baselines.DeepPrep.deepprep.DeepPrep`:
      sandbox (re-using DeepPrep's :class:`Sandbox`).
   2. Reset the sandbox and infer the dataset's :class:`DataContext` via
      SAGA's helpers (so both tabular and rec datasets are supported).
-  3. Run the MCTS solver over BAT's DPAS action set using the original
-     combined target-column and sampled validation-metric reward.
-  4. Take the first of BAT's two ranked END candidates, attach DAG metadata,
+  3. Run DPAS MCTS with either native fused reward or the DPPBench
+     validation extension (fixed error scale and schema-matched revision).
+  4. Rank END candidates using the selected mode, attach DAG metadata,
      hard-validate it without repair, and run the final evaluation.
   5. Persist YAML pipeline, agent log, search tree, and best paths under
      ``outputs/BAT/<data_name>/``.
@@ -37,6 +37,7 @@ from .mcts import MCTSSolver
 from .reward import BATReward, BATRewardConfig
 from .sandbox import Sandbox
 from .llm_client import BATLLMClient
+from baselines.common.candidate_archive import CandidateArchive, ArchivedEvaluator, archive_enabled
 
 
 CONFIG_KEYS = (
@@ -114,8 +115,18 @@ class BAT:
         model_name: Optional[str] = None,
         config_path: Optional[str] = None,
         shared_repair: bool = True,
+        search_mode: Optional[str] = None,
+        error_reward_scale: Optional[float] = None,
+        input_feedback: bool = True,
+        state_consistency: bool = True,
+        strict_selection: bool = True,
     ) -> None:
         self.shared_repair = shared_repair
+        self.input_feedback = input_feedback
+        self.state_consistency = state_consistency
+        self.strict_selection = strict_selection
+        if search_mode is not None and search_mode not in ("native", "validation"):
+            raise ValueError("BAT search_mode must be native or validation")
         cfg = load_baseline_config(
             config_path or default_config_path(__file__), CONFIG_KEYS
         )
@@ -146,6 +157,8 @@ class BAT:
         reward_beta = resolve_config_value(cfg, "reward_beta", reward_beta)
         reward_gamma = resolve_config_value(cfg, "reward_gamma", reward_gamma)
         use_downstream = resolve_config_value(cfg, "use_downstream", use_downstream)
+        search_mode = search_mode or ("validation" if use_downstream else "native")
+        self.search_mode = search_mode
         use_llm_judge = resolve_config_value(cfg, "use_llm_judge", use_llm_judge)
         columns_match_threshold = resolve_config_value(
             cfg, "columns_match_threshold", columns_match_threshold
@@ -186,6 +199,8 @@ class BAT:
             use_downstream=bool(use_downstream),
             use_llm_judge=bool(use_llm_judge),
             columns_match_threshold=float(columns_match_threshold),
+            mode=search_mode,
+            error_reward_scale=error_reward_scale,
         )
 
         self.small_n = int(small_n) if small_n else 0
@@ -225,7 +240,13 @@ class BAT:
 
     # ------------------------------------------------------------------
     def run(self) -> dict:
+        from dppbench.operators.feature_engineering.select_feature import strict_selection_scope
+        with strict_selection_scope(self.strict_selection):
+            return self._run()
+
+    def _run(self) -> dict:
         t0 = time.time()
+        archive = CandidateArchive(self.output_dir, input_feedback=self.input_feedback) if archive_enabled() else None
 
         # 1. Build the in-loop downstream evaluator (small-N).
         agent_evaluator: Optional[BATEvaluator] = None
@@ -244,6 +265,8 @@ class BAT:
             agent_evaluator.set_evaluate_std_test(False)
             if self.fast_train:
                 agent_evaluator.set_fast_mode(True)
+            if archive is not None:
+                agent_evaluator = ArchivedEvaluator(agent_evaluator, archive)
 
         # 2. Sandbox + context inference.
         sandbox = Sandbox(
@@ -260,6 +283,7 @@ class BAT:
 
             if self.verbose:
                 print("=" * 60)
+                print(f"[BAT] search_mode={self.search_mode} (DPPBench validation extension when enabled)")
                 print(f"[BAT] dataset={self.data_name}  task={ctx.task_type}")
                 print(f"[BAT] numeric={len(ctx.numeric_cols)}  "
                       f"categorical={len(ctx.categorical_cols)}  "
@@ -307,15 +331,27 @@ class BAT:
                 early_stop_eps=self.early_stop_eps,
                 seed=self.seed,
                 verbose=self.verbose,
+                candidate_archive=archive,
+                search_mode=self.search_mode,
+                state_consistency=self.state_consistency,
+                strict_selection=self.strict_selection,
             )
-            mcts_res = solver.solve()
+            try:
+                mcts_res = solver.solve()
+                if archive is not None:
+                    archive.event("search_end", rollouts=mcts_res.n_rollouts,
+                                  terminal_candidates=len(mcts_res.end_nodes),
+                                  selected_candidates=len(mcts_res.selected_nodes))
+            finally:
+                if archive is not None:
+                    archive.save()
 
             best_node = mcts_res.best_node
             if best_node is None:
                 # Preserve failure rather than synthesizing a substitute pipeline.
                 if self.verbose:
                     print("[BAT] no terminal candidate; returning an empty failure candidate.")
-                pipeline = Pipeline()
+                pipeline = Pipeline(sources=[{'id': 's0', 'table': ctx.primary_table}], train_prev=['s0'])
             else:
                 pipeline = (best_node.effective_pipeline.copy() if self.shared_repair
                             else Pipeline(steps=list(best_node.final_pipeline_steps)))
@@ -323,6 +359,8 @@ class BAT:
             if not self.shared_repair:
                 assign_dag_structure(pipeline, ctx)
             check_report = check_pipeline(pipeline, ctx)
+            if best_node is None:
+                check_report.errors.insert(0, 'BAT search produced no terminal candidate; see agent_log.json')
             legal = check_report.valid
 
             if self.verbose:
@@ -372,6 +410,11 @@ class BAT:
                         "use_downstream": self.reward_cfg.use_downstream,
                         "use_llm_judge": self.reward_cfg.use_llm_judge,
                         "reward_alpha": self.reward_cfg.alpha,
+                        "search_mode": self.search_mode,
+                        "input_feedback": self.input_feedback,
+                        "state_consistency": self.state_consistency,
+                        "strict_selection": self.strict_selection,
+                        "error_reward_scale": reward_model.error_reward_scale,
                         "reward_beta": self.reward_cfg.beta,
                         "reward_gamma": self.reward_cfg.gamma,
                         "best_node": best_node_dump,

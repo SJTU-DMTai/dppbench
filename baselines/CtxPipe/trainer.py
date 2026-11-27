@@ -5,6 +5,8 @@ import math
 import time
 from dataclasses import dataclass
 from typing import Optional
+from pathlib import Path
+from baselines.common.search_diagnostics import append_record
 
 
 @dataclass
@@ -20,6 +22,7 @@ class EpisodeRecord:
     trace: list[dict]
     logical_pipeline_id: int
     logical_order: list[str]
+    pipeline_hash: str = ""
 
 
 class CtxPipeTrainer:
@@ -82,10 +85,15 @@ class CtxPipeTrainer:
         episode = self._start_episode(self._epsilon(0))
         best_record = None
         best_pipeline_yaml = None
+        actual_frames = 0
+        stop_reason = "frame_budget"
+        updates = []
 
         for frame in range(1, self.frames + 1):
             if getattr(self.env.evaluator, 'evaluation_budget_exhausted', False):
+                stop_reason = "evaluation_budget"
                 break
+            actual_frames = frame
             epsilon = self._epsilon(frame)
             component = self.env.current_component_id()
             if component is None:
@@ -133,8 +141,18 @@ class CtxPipeTrainer:
                 and len(self.agent.buffer.logical_buffer) >= self.logical_batch_size
                 and frame % self.backpropagate_interval == 0
             ):
-                self.agent.learn_components(self.batch_size)
-                self.agent.learn_logical(self.logical_batch_size)
+                update_started = time.monotonic()
+                component_losses = self.agent.learn_components(self.batch_size)
+                logical_loss = self.agent.learn_logical(self.logical_batch_size)
+                update = {"frame": frame, "component_losses": component_losses,
+                          "logical_loss": logical_loss,
+                          "component_mode_losses": getattr(self.agent, "last_component_mode_losses", {}),
+                          "logical_mode_losses": getattr(self.agent, "last_logical_mode_losses", {}),
+                          "seconds": time.monotonic()-update_started,
+                          "component_steps": getattr(self.agent, "component_updates", 0),
+                          "logical_steps": getattr(self.agent, "logical_updates", 0)}
+                updates.append(update)
+                append_record(Path(self.output_dir)/"policy_updates.jsonl" if self.output_dir else None, update)
 
             if self.output_dir and frame % self.checkpoint_interval == 0:
                 self.agent.save(f"{self.output_dir}/q_network_frame_{frame}.pt")
@@ -157,8 +175,13 @@ class CtxPipeTrainer:
                     trace=list(episode["trace"]),
                     logical_pipeline_id=episode["logical_id"],
                     logical_order=list(self.env.current_order),
+                    pipeline_hash=pipeline.hash(),
                 )
                 self.history.append(record)
+                append_record(Path(self.output_dir)/"policy_episodes.jsonl" if self.output_dir else None,
+                              {"episode": record.episode, "frame": frame, "hash": record.pipeline_hash,
+                               "fitness": record.fitness, "success": success, "epsilon": epsilon,
+                               "seconds": record.duration_seconds})
                 if success and fitness is not None and (
                     best_record is None or fitness > best_record.fitness
                 ):
@@ -172,6 +195,7 @@ class CtxPipeTrainer:
                         f"fitness={value} ops={record.ops}"
                     )
                 if getattr(self.env.evaluator, 'evaluation_budget_exhausted', False) is True:
+                    stop_reason = "evaluation_budget"
                     break
                 episode = self._start_episode(epsilon)
 
@@ -179,12 +203,14 @@ class CtxPipeTrainer:
             "history": self.history,
             "best_record": best_record,
             "best_pipeline_yaml": best_pipeline_yaml,
+            "policy_updates": updates,
             "training_stats": {
                 "component_optimizer_steps": getattr(self.agent, 'component_updates', 0),
                 "logical_optimizer_steps": getattr(self.agent, 'logical_updates', 0),
                 "component_parameter_changes": getattr(self.agent, 'component_parameter_changes', 0),
                 "logical_parameter_changes": getattr(self.agent, 'logical_parameter_changes', 0),
-                "frames": self.frames,
+                "frames": actual_frames, "requested_frames": self.frames,
+                "stop_reason": stop_reason,
             },
         }
 

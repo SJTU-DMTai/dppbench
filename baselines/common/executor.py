@@ -9,6 +9,7 @@ import copy
 import gc
 import hashlib
 import json
+import math
 import pandas as pd
 import numpy as np
 
@@ -66,6 +67,7 @@ class TrainingExecutor:
         self._fast_mode = False
         self._fast_overrides = None
         self._evaluate_std_test = True
+        self.record_input_fingerprints = False
 
     def set_evaluate_std_test(self, enabled: bool):
         """Enable/disable frozen std-test evaluation for this executor."""
@@ -158,6 +160,16 @@ class TrainingExecutor:
             from dppbench.rec_partition import file_fingerprint
             if state['audit'].get('frozen_sha256') != file_fingerprint(path):
                 raise ValueError('Prepared recommendation partitions do not match the frozen training file')
+            # Validation preparation and query selection are separate states.
+            # Apply the cap once even when an isolation loader prepared validation.
+            small_n = getattr(data, '_search_small_n', 0)
+            audit = getattr(data, 'partition_audit_', {})
+            if small_n and state['audit']['pool_rows'] > small_n:
+                val_limit = int(math.ceil(small_n * data.model_cfg.get('train', {}).get('val_ratio', .1)))
+                if (audit.get('train_query_limit'), audit.get('val_query_limit')) != (small_n-val_limit, val_limit):
+                    from dppbench.rec_partition import public_search_view
+                    public_search_view(data, small_n)
+                    frame = data.interaction_df
             from dppbench.rec_protocol import assert_disjoint
             identity_cols = [data._user_id_col, data._item_id_col,
                              data.model_cfg.get('feature', {}).get('time_col', 'timestamp')]
@@ -694,7 +706,8 @@ class TrainingExecutor:
                 metrics = train_cfg.get(
                     "metrics", ["rmse"] if model_params.get("task") != "binary" else ["auc"],
                 )
-                val_result = model.evaluate(X_val_num, y_val, metrics=metrics)
+                val_result = self._evaluate_tabular_validation(
+                    model, X_train_num, y_train, X_val_num, y_val, metrics, val_df, id_col)
                 eval_X_train_for_std = X_train  # column reference only
                 eval_use_seq = True
             elif model_name in TABULAR_DEEP_MODELS:
@@ -712,7 +725,8 @@ class TrainingExecutor:
                 metrics = train_cfg.get(
                     "metrics", ["auc"] if model_params.get("task", "binary") == "binary" else ["rmse"],
                 )
-                val_result = model.evaluate(X_val, y_val, metrics=metrics)
+                val_result = self._evaluate_tabular_validation(
+                    model, X_train, y_train, X_val, y_val, metrics, val_df, id_col)
                 eval_X_train_for_std = X_train
                 eval_use_seq = False
             else:
@@ -732,7 +746,9 @@ class TrainingExecutor:
                 metrics = train_cfg.get(
                     "metrics", ["auc"] if model_params.get("task", "binary") == "binary" else ["rmse"],
                 )
-                val_result = model.evaluate(X_val, y_val, metrics=metrics)
+                val_result = self._evaluate_tabular_validation(
+                    model, X_train, y_train, X_val, y_val, metrics, val_df, id_col,
+                    train_sample_weight, val_sample_weight)
                 eval_X_train_for_std = X_train
                 eval_use_seq = False
 
@@ -777,6 +793,17 @@ class TrainingExecutor:
 
         result["duration_seconds"] = round(time.time() - start_time, 1)
         return result
+
+    def _evaluate_tabular_validation(self, model, X_train, y_train, X_val, y_val,
+                                     metrics, val_df, id_col, train_weight=None, val_weight=None):
+        if not self.record_input_fingerprints:
+            return model.evaluate(X_val, y_val, metrics=metrics)
+        from baselines.common.input_fingerprints import evaluate_with_fingerprints
+        identity_cols = [col for col in (id_col, "__source_row__", "__row_idx__")
+                         if col and col in val_df.columns]
+        row_ids = val_df[list(dict.fromkeys(identity_cols))] if identity_cols else None
+        return evaluate_with_fingerprints(model, X_train, y_train, X_val, y_val, metrics,
+                                         train_weight, val_weight, row_ids)
 
     def _run_graph_training(self):
         """Train a GNN (GCN / GraphSAGE / GAT) on a node-classification task.

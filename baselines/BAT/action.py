@@ -173,7 +173,7 @@ def _observation_text(obs) -> str:
 def expected_target_columns(ctx: DataContext) -> list[str]:
     """Compute the BAT target-instance-free schema expectation."""
     cols: list[str] = []
-    if ctx.task_type == "tabular":
+    if ctx.task_type in ("tabular", "graph"):
         cols.extend(ctx.numeric_cols)
         cols.extend(ctx.categorical_cols)
         if ctx.target_col:
@@ -201,7 +201,7 @@ def expected_target_columns(ctx: DataContext) -> list[str]:
 def _sandbox_columns(sandbox: "Sandbox") -> list[str]:
     if sandbox.data is None:
         return []
-    if sandbox.task_type == "tabular":
+    if sandbox.task_type in ("tabular", "graph"):
         df = getattr(sandbox.data, "train_df", None)
     else:
         df = getattr(sandbox.data, "interaction_df", None)
@@ -280,6 +280,8 @@ class ActionContext:
     verbose: bool = False
     previous_pipeline_texts: list[str] = field(default_factory=list)
     downstream_evaluator: Any = None
+    candidate_archive: Any = None
+    strict_selection: bool = True
 
 
 def evaluate_downstream_feedback(node: MCTSNode, action_ctx: ActionContext) -> None:
@@ -427,6 +429,8 @@ class TransformationAction(BaseAction):
             max_chain_len=action_ctx.max_chain_len,
         )
         prompt += _previous_pipeline_prompt(action_ctx.previous_pipeline_texts or [])
+        if action_ctx.candidate_archive is not None:
+            prompt += action_ctx.candidate_archive.feedback()
         nodes = []
         seen: set[str] = set()
         for _ in range(max(1, action_ctx.n_action_samples)):
@@ -442,7 +446,8 @@ class TransformationAction(BaseAction):
                     break
                 raise
             chain_str = _repair_pipeline_response(response, action_ctx) or ""
-            steps, parse_error = _parse_chain_safe(chain_str, ctx, action_ctx.rng)
+            steps, parse_error = _parse_chain_safe(
+                chain_str, ctx, action_ctx.rng, strict_selection=action_ctx.strict_selection)
             if parse_error is None:
                 steps, columns_match, column_similarity, exec_error = _score_steps_structurally(
                     steps, action_ctx
@@ -504,6 +509,8 @@ class TransformationRevisionAction(BaseAction):
             max_chain_len=action_ctx.max_chain_len,
         )
         prompt += _previous_pipeline_prompt(action_ctx.previous_pipeline_texts or [])
+        if action_ctx.candidate_archive is not None:
+            prompt += action_ctx.candidate_archive.feedback()
         nodes = []
         seen: set[str] = set()
         for _ in range(max(1, action_ctx.n_action_samples)):
@@ -519,7 +526,8 @@ class TransformationRevisionAction(BaseAction):
                     break
                 raise
             chain_str = _repair_pipeline_response(response, action_ctx) or ""
-            steps, parse_error = _parse_chain_safe(chain_str, ctx, action_ctx.rng)
+            steps, parse_error = _parse_chain_safe(
+                chain_str, ctx, action_ctx.rng, strict_selection=action_ctx.strict_selection)
             if parse_error is None:
                 steps, columns_match, column_similarity, exec_error = _score_steps_structurally(
                     steps, action_ctx
@@ -594,11 +602,13 @@ def _parse_chain_safe(
     chain_str: str,
     ctx: DataContext,
     rng: random.Random,
+    strict_selection: bool = False,
 ) -> tuple[list[PipelineStep], Optional[str]]:
     if not chain_str.strip():
         return [], "empty pipeline chain"
     try:
-        steps = chain_to_steps(chain_str, ctx, rng, strict_instances=True)
+        steps = chain_to_steps(chain_str, ctx, rng, strict_instances=True,
+                               strict_selection=strict_selection)
     except ChainParseError as e:
         return [], f"ChainParseError: {e}"
     except Exception as e:  # pragma: no cover - defensive
@@ -634,7 +644,9 @@ _NODE_TO_ACTION_CLASSES: dict[MCTSNodeType, list[type[BaseAction]]] = {
 }
 
 
-def get_valid_action_space_for_node(node: MCTSNode) -> list[type[BaseAction]]:
+def get_valid_action_space_for_node(
+    node: MCTSNode, continue_after_schema_match: bool = False,
+) -> list[type[BaseAction]]:
     """Return the list of legal action classes for ``node``.
 
     Mirrors BAT's logic:
@@ -646,7 +658,8 @@ def get_valid_action_space_for_node(node: MCTSNode) -> list[type[BaseAction]]:
     """
     raw = list(_NODE_TO_ACTION_CLASSES.get(node.node_type, []))
 
-    if node.node_type == MCTSNodeType.TRANSFORMATION and node.columns_match and not node.downstream_error:
+    if (not continue_after_schema_match and node.node_type == MCTSNodeType.TRANSFORMATION
+            and node.columns_match and not node.downstream_error):
         raw = [EndAction]
 
     seen_classes: set[type[BaseAction]] = set()

@@ -62,7 +62,7 @@ _PARENT_BODY_RE = re.compile(r"<parent>(.*?)</parent>", re.DOTALL)
 _PIPELINE_BODY_RE = re.compile(r"<pipeline>(.*?)</pipeline>", re.DOTALL)
 _BACKTRACK_RE = re.compile(r"<backtrack\s*/?>")
 _OP_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z_0-9]*)\s*(\((.*)\))?$", re.DOTALL)
-_NATIVE_CALL = r"[A-Za-z_][A-Za-z_0-9]*\s*\((?:[^()]|\([^()]*\))*\)"
+_NATIVE_CALL = r"[A-Za-z_][A-Za-z_0-9]*(?:[ \t]*\((?:[^()]|\([^()]*\))*\))?"
 _NATIVE_EXECUTE_RE = re.compile(
     rf"(?ms)^[ \t]*(?P<chain>{_NATIVE_CALL}(?:\s*-->\s*{_NATIVE_CALL})*)"
     r"\s*</execute>"
@@ -83,7 +83,7 @@ def _extract_reasoning(text: str, regex: re.Pattern) -> Optional[str]:
     return match.group(1).strip() if match else None
 
 
-def parse_response(text: str) -> ParsedAction:
+def parse_response(text: str, *, strict_surface: bool = False) -> ParsedAction:
     plan = _extract_reasoning(text, _PLAN_RE)
     think = _extract_reasoning(text, _THINK_RE)
     if not think and "</think>" in text:
@@ -97,7 +97,11 @@ def parse_response(text: str) -> ParsedAction:
     found = []
     # Tags quoted in reasoning/prose are not actions. Actual tagged actions
     # must start a line (or follow a complete reasoning block).
-    action_text = re.sub(r"<(?:think|plan)>.*?</(?:think|plan)>", "", text, flags=re.DOTALL)
+    if strict_surface:
+        from .action_protocol import action_surface
+        action_text = action_surface(text)
+    else:
+        action_text = re.sub(r"<(?:think|plan)>.*?</(?:think|plan)>", "", text, flags=re.DOTALL)
     if "</think>" in action_text:
         action_text = action_text.rsplit("</think>", 1)[-1]
     for kind, regex in _ACTIONS.items():
@@ -138,6 +142,11 @@ def protocol_diagnostic(text: str) -> str:
         text = text.rsplit('</think>', 1)[-1]
     if re.search(r'^\s*(?:\d+[.)]|[-*])\s+\w+\(', text, re.MULTILINE):
         return 'numbered_or_bulleted_chain: remove leading numbering/bullets; start with the exact operator name.'
+    bare_answer = re.search(
+        rf"(?ms)^[ \t]*{_NATIVE_CALL}(?:\s*-->\s*{_NATIVE_CALL})*\s*</answer>", text)
+    if bare_answer or "</answer>" in text and not re.search(r"<answer(?:\s[^>]*)?>", text):
+        return ("missing_opening_answer: use <answer>EXACT EXISTING MATERIALIZED PATH</answer>; "
+                "a bare chain ending in </answer> is not an action.")
     if text.count('</execute>') > 1:
         return 'multiple_actions: submit exactly one complete action.'
     if '</execute>' not in text and not re.search(r'</(?:answer|expand|solution|operator)>', text):
@@ -213,6 +222,7 @@ def chain_to_steps(
     *,
     drop_terminate: bool = True,
     strict_instances: bool = False,
+    strict_selection: bool = False,
 ) -> list[PipelineStep]:
     """Parse a concrete operator chain.
 
@@ -256,13 +266,17 @@ def chain_to_steps(
             params.update(supplied)
             target = base.target
         errors = validate_step_params(op_name, params, ctx, strict=True)
+        if strict_selection and op_name == "SelectFeature":
+            from dppbench.operators.feature_engineering.select_feature import selection_parameter_errors
+            errors.extend(selection_parameter_errors(params))
         if errors:
             raise ChainParseError(
                 "; ".join(errors)
                 + f". {op_name} accepted keywords: {sorted(get_operator_param_names(op_name) or [])}; "
                 + f"required: {list(spec.required_params)}; defaults: {spec.default_params}. "
                 + "Do not pass df= or table=; the environment supplies the input. "
-                + "Resubmit a corrected full path inside <expand>, with a brief <plan>."
+                + "Return the corrected full path on one line ending in </execute>; "
+                  "use exact operator names and keyword arguments, without numbering or a <plan> block."
             )
         steps.append(PipelineStep(op=op_name, target=target, params=params))
     if not steps:
@@ -299,6 +313,15 @@ class TreeAgent:
         max_solution_attempts: int = 1,
         model_config: dict | None = None,
         shared_repair: bool = False,
+        diagnostics_dir=None,
+        error_recovery: bool = True,
+        input_feedback: bool = True,
+        state_consistency: bool = True,
+        strict_selection: bool = True,
+        repetition_recovery: bool = False,
+        action_protocol: bool = False,
+        rich_guidance: bool = False,
+        strict_response_parse: bool = True,
     ) -> None:
         self.shared_repair = shared_repair
         self.repair_seed = seed
@@ -319,30 +342,231 @@ class TreeAgent:
         self._validated_pipelines: dict[str, Pipeline] = {}
         self.downstream_evaluator = downstream_evaluator
         self.candidate_scores: dict[str, dict] = {}
+        self._effective_scores = {}
+        self._duplicate_streak = 0
+        self._last_feedback_best = None
+        from baselines.common.candidate_archive import CandidateArchive, archive_enabled
+        self.input_feedback = input_feedback
+        self.state_consistency = state_consistency
+        self.strict_selection = strict_selection
+        self.repetition_recovery = repetition_recovery
+        self.action_protocol = action_protocol
+        self.rich_guidance = rich_guidance
+        self.strict_response_parse = strict_response_parse
+        self.candidate_archive = CandidateArchive(diagnostics_dir, input_feedback=input_feedback) if archive_enabled() else None
+        self._last_model_input = None
+        self._input_repeat_streak = 0
+        self._branch_visits = {}
+        self.error_recovery = error_recovery
+        self._last_failure = None
+        self._failure_streak = 0
+        self._failure_counts = {}
+        self._reset_messages = False
+        self._compact_feedback = None
+        self.repeated_feedback_resets = 0
 
-    def _downstream_feedback(self, node: SearchNode) -> str:
+    @staticmethod
+    def _effective_key(pipeline):
+        from baselines.common.candidate_archive import effective_key
+        return effective_key(pipeline)
+
+    def _downstream_feedback(self, node: SearchNode, allow_recovery=True) -> str:
         pipeline = self._pipeline_for_node(node)
         key = canonical_path(node.accumulated_steps)
+        effective_key = self._effective_key(pipeline)
+        duplicate = effective_key in self._effective_scores
+        archived = None
+        if self.candidate_archive is not None:
+            archived, duplicate = self.candidate_archive.evaluate(
+                pipeline, self.downstream_evaluator, node.node_id, key)
+        self._duplicate_streak = self._duplicate_streak + 1 if duplicate else 0
         if key not in self.candidate_scores:
-            fitness, metrics, error = self.downstream_evaluator.evaluate_for_agent(pipeline)
-            if fitness is None or not math.isfinite(fitness):
-                error = error or 'No finite validation fitness (higher is better) returned'
-            self.candidate_scores[key] = dict(path=key, fitness=fitness if not error else None,
-                                              metric_name=getattr(self.downstream_evaluator, 'metric_key', None),
-                                              metrics=metrics, error=error, effective_hash=pipeline.hash())
+            if archived is not None:
+                fitness, metrics, error = archived['fitness'], archived['metrics'], archived['error']
+            elif duplicate:
+                previous = self._effective_scores[effective_key]
+                fitness, metrics, error = previous['fitness'], previous['metrics'], previous['error']
+            else:
+                fitness, metrics, error = self.downstream_evaluator.evaluate_for_agent(pipeline)
+                if fitness is None or not math.isfinite(fitness):
+                    error = error or 'No finite validation fitness returned'
+            record = dict(path=key, fitness=fitness if not error else None,
+                          metric_name=getattr(self.downstream_evaluator, 'metric_key', None),
+                          metrics=metrics, error=error, effective_hash=pipeline.hash(),
+                          evaluated=not duplicate, duplicate_effective_candidate=duplicate)
+            record['node_id'] = node.node_id
             if node.node_id in self.repaired_candidates:
                 item = self.repaired_candidates[node.node_id]
-                self.candidate_scores[key].update(repair=item['diff'], raw_yaml=item['raw_yaml'], effective_yaml=pipeline.to_yaml())
+                record.update(repair=item['diff'], raw_yaml=item['raw_yaml'], effective_yaml=pipeline.to_yaml())
+            self.candidate_scores[key] = record
+            self._effective_scores.setdefault(effective_key, record)
         record = self.candidate_scores[key]
+        from baselines.common.candidate_archive import model_input_identity
+        identity = model_input_identity(record) if self.input_feedback else None
+        self._input_repeat_streak = (self._input_repeat_streak + 1
+                                     if identity and identity == self._last_model_input else 0)
+        self._last_model_input = identity
+        if self.error_recovery and record['fitness'] is not None:
+            self._last_failure = None
+            self._failure_streak = 0
         valid = [r for r in self.candidate_scores.values() if r['fitness'] is not None]
         best = max(valid, key=lambda r: r['fitness']) if valid else None
-        return (
-            '\nSampled downstream feedback: ' + json.dumps(record, default=str)
-            + '\nBest sampled validation fitness (higher is better) so far: ' + (str(best['fitness']) if best else 'none')
-            + '\nContinue exploring a different legal full path to improve validation fitness (higher is better). '
-            'Use training errors to revise operators; do not repeat the same path. '
-            'Do not use test metrics or force extra operators merely to increase length.'
-        )
+        previous_best = self._last_feedback_best
+        current = record['fitness']
+        delta = current - previous_best if current is not None and previous_best is not None else None
+        self._last_feedback_best = best['fitness'] if best else None
+        summary = dict(delta_vs_previous_best=delta, comparison=(
+                           'first scored baseline' if previous_best is None else
+                           'failed' if current is None else 'improved' if delta > 0 else
+                           'tied best' if delta == 0 else 'worse than previous best'),
+                       effective_path=canonical_path(pipeline.steps), fitness=record['fitness'],
+                       metric=record['metric_name'], error=str(record['error'])[:500] if record['error'] else None,
+                       repair_version=record.get('repair', {}).get('version'),
+                       added_ops=[s['op'] for s in record.get('repair', {}).get('added', [])],
+                       duplicate=duplicate, distinct_effective_candidates=len(self._effective_scores),
+                       best_fitness=best['fitness'] if best else None)
+        feedback = '\nSampled downstream feedback: ' + json.dumps(summary, default=str)
+        if self.input_feedback and self.candidate_archive is not None:
+            equivalence = self.candidate_archive.input_equivalence(archived)
+            feedback += '\nObserved input equivalence: ' + json.dumps(equivalence)
+            if equivalence.get("same_model_input_count"):
+                feedback += ("\nDATA EQUIVALENT: this DAG has the same observed model input as an earlier "
+                             "candidate. Distinct DAGs retain separate evaluations; this adds no new observed input. "
+                             "Change an applicable feature transformation or training-row selection, "
+                             "not only unused parameters, operator order or no-op column lists. "
+                             "Preserve the fixed validation partition.")
+        if duplicate:
+            feedback += ('\nDUPLICATE: this effective pipeline was already evaluated. Repeating it is not '
+                         'a new experiment, including spelling out operators supplied by shared repair.')
+        if self._duplicate_streak >= 2:
+            feedback += (f'\nThe last {self._duplicate_streak} proposals all reused earlier evaluations. '
+                         'For your next experiment, identify a column or statistic in the training profile, '
+                         'change one operator or parameter, and execute the revised full path. '
+                         'Explain how the change could affect validation fitness.')
+        if self.candidate_archive is not None:
+            feedback += self.candidate_archive.feedback()
+            if allow_recovery and self._input_repeat_streak >= 2 and record['fitness'] is not None:
+                feedback += self._switch_repeated_branch(node, effective_key, reason="repeated_model_input")
+            elif allow_recovery and self._duplicate_streak >= 2 and record['fitness'] is not None:
+                feedback += self._switch_repeated_branch(node, effective_key)
+        if record['fitness'] is None:
+            feedback += self._failure_feedback(
+                record['error'] or "No valid validation fitness", key,
+                max((item.get('turn', 0) for item in self.transcript), default=0),
+                evaluation_attempted=True)
+        if self.action_protocol and best is not None:
+            feedback += ("\nTo finish, copy this already-scored action exactly:\n"
+                         f"<answer>{best['path']}</answer>\n"
+                         "Otherwise submit one different concrete chain ending in </execute>.")
+        return feedback
+
+    def _switch_repeated_branch(self, node, current_key, reason="repeated_candidate"):
+        records = (self.candidate_archive.records if self.candidate_archive is not None
+                   else self._effective_scores)
+        choices = [(key, record) for key, record in records.items()
+                   if key != current_key and record['fitness'] is not None
+                   and record.get('node_id') in self.tree.nodes]
+        from baselines.common.candidate_archive import model_input_identity
+        current_identity = model_input_identity(records.get(current_key, {}))
+        if self.input_feedback and current_identity:
+            # Equivalent DAGs are not alternative data branches; unknown fingerprints remain eligible.
+            choices = [(key, record) for key, record in choices
+                       if model_input_identity(record) != current_identity]
+            representatives = {}
+            for key, record in sorted(choices, key=lambda item: -item[1]['fitness']):
+                identity = model_input_identity(record) or key
+                representatives.setdefault(identity, (key, record))
+            choices = list(representatives.values())
+        choices.sort(key=lambda item: (-item[1]['fitness'], item[1]['effective_hash']))
+        if choices:
+            key, record = min(choices[:3], key=lambda item: self._branch_visits.get(
+                (model_input_identity(item[1]) or item[0]) if self.input_feedback else item[0], 0))
+            target = self.tree.nodes[record['node_id']]
+            visit_key = (model_input_identity(record) or key) if self.input_feedback else key
+        else:
+            target = self.tree.nodes[self.tree.root_id]
+        # Restore before changing the cursor, so a failed restore cannot fake a switch.
+        obs = self.sandbox.restore(target.snapshot)
+        self.tree.set_cursor(target.node_id)
+        if choices:
+            self._branch_visits[visit_key] = self._branch_visits.get(visit_key, 0) + 1
+        self._duplicate_streak = 0
+        self._input_repeat_streak = 0
+        self._last_model_input = None
+        if self.candidate_archive is not None:
+            self.candidate_archive.branch_switches += 1
+            self.candidate_archive.event("branch_switch", from_node=node.node_id,
+                                         to_node=target.node_id, reason=reason,
+                                         from_model_input=current_identity,
+                                         to_model_input=model_input_identity(record) if choices else None,
+                                         path=canonical_path(target.accumulated_steps))
+        feedback = ("\nBranch switched: " + reason + "."
+                    "\nCurrent materialized path: " + canonical_path(target.accumulated_steps)
+                    + "\nCurrent observation:\n" + obs.text + "\n" + self._revision_hint())
+        if self.repetition_recovery and reason in ("repeated_candidate", "repeated_model_input"):
+            best = max((r for r in self.candidate_scores.values() if r["fitness"] is not None),
+                       key=lambda r: r["fitness"], default=None)
+            instruction = (
+                "\nThe repeated chain was scored already; </execute> does not finish search. "
+                "Test one different feature or training-row transformation, with concrete catalog keywords. "
+                "Preserve the fixed validation partition. "
+                "To finish instead, use <answer>EXACT SCORED PATH</answer>, with both tags."
+            )
+            feedback += instruction
+            self._compact_feedback = (
+                "Repeated proposal recovery. No new score was invented."
+                "\nCurrent materialized path: " + canonical_path(target.accumulated_steps)
+                + "\nCurrent observation:\n" + obs.text
+                + ("\nBest scored path: " + best["path"] + "\nValidation fitness: " + str(best["fitness"])
+                   if best else "")
+                + instruction
+            )
+            self._reset_messages = True
+            self.repeated_feedback_resets += 1
+            if self.candidate_archive is not None:
+                self.candidate_archive.event("repeat_feedback_reset", reason=reason,
+                                             cursor=target.node_id, best_fitness=best["fitness"] if best else None)
+        return feedback
+
+    def _failure_feedback(self, error, proposal, turn, evaluation_attempted=False):
+        if not self.error_recovery:
+            return ""
+        if evaluation_attempted:
+            self.n_errors += 1
+        signature = re.sub(r"\s+", " ", (str(error).splitlines() or ["unknown failure"])[0]).strip()
+        self._failure_counts[signature] = self._failure_counts.get(signature, 0) + 1
+        self._failure_streak = self._failure_streak + 1 if signature == self._last_failure else 1
+        self._last_failure = signature
+        text = ("\nREJECTED PROPOSAL: " + (
+                "this candidate evaluation failed and received NO valid validation score. "
+                if evaluation_attempted else "this failed proposal was NOT scored. ") +
+                "Earlier validation scores belong only to their recorded successful paths, "
+                "not to this proposed extension or any unexecuted operator. "
+                "Do not claim the failed chain was validated. Fix the named argument using "
+                "the accepted keywords, or choose a different legal transformation.")
+        valid = [record for record in self.candidate_scores.values() if record['fitness'] is not None]
+        if valid:
+            best = max(valid, key=lambda record: record['fitness'])
+            text += "\nBest actually scored path: " + best['path']
+            text += "\nIts validation fitness: " + str(best['fitness'])
+        if self.candidate_archive is not None:
+            self.candidate_archive.event("proposal_failure", turn=turn, error=signature,
+                                         repeated=self._failure_streak,
+                                         total_same_error=self._failure_counts[signature],
+                                         proposal=proposal, scored=False,
+                                         evaluation_attempted=evaluation_attempted)
+        if self._failure_streak >= 2 and self.n_errors < self.max_err_cnt:
+            cursor = self.tree.cursor
+            text += self._switch_repeated_branch(
+                cursor, self._effective_key(self._pipeline_for_node(cursor)), reason="repeated_error")
+            text += "\nThe repeated failed proposal is discarded. Start from the restored path above."
+            if self.candidate_archive is not None:
+                text += self.candidate_archive.feedback()
+            self._reset_messages = True
+            self._compact_feedback = None
+            self._last_failure = None
+            self._failure_streak = 0
+        return text
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -351,6 +575,12 @@ class TreeAgent:
     def _record_feedback(self, feedback: str, turn: int) -> None:
         """Persist full feedback and expose failures in the experiment log."""
         self.transcript.append({"role": "environment", "content": feedback, "turn": turn})
+        if self.candidate_archive is not None:
+            error_text = next((feedback.split(marker, 1)[1][:800]
+                               for marker in ("error: ", "Candidate contract errors: ")
+                               if marker in feedback), None)
+            self.candidate_archive.event("feedback", turn=turn, errors=self.n_errors,
+                                         cursor=self.tree.cursor_id, error=error_text)
         # Do not dump data observations or prompts into the main log.
         for marker in ("error: ", "Candidate contract errors: "):
             if marker in feedback:
@@ -366,8 +596,11 @@ class TreeAgent:
                  f"Mandatory operators still required: {remaining}. These are not optional.",
                  "Keep the exact operator names listed above; do not lowercase or add underscores. "
                  "Use keyword arguments, --> separators, and one complete action; no numbered lists or End operator.",
+                 "Write no-argument operators as calls, for example LabelEncode().",
                  "Existing paths are preserved. Extend a path by copying it and appending an operator; "
                  "a standalone operator starts a separate root branch and does not merge previous branches."]
+        if path != "root":
+            lines.append(f"To finish with this existing path, use both tags: <answer>{path}</answer>.")
         for name, params in [('HandleMV', {'cols': None}), ('LabelEncode', {'cols': None})]:
             if name in remaining:
                 example = canonical_path([PipelineStep(name, self.ctx.primary_table, params)])
@@ -423,7 +656,8 @@ class TreeAgent:
         summary_lines = [
             f"task_type={self.ctx.task_type} dataset={self.ctx.data_name}",
             f"target_col={self.ctx.target_col} time_col={self.ctx.time_col} id_col={self.ctx.id_col}",
-            f"user_col={self.ctx.user_col} item_col={self.ctx.item_col}",
+            *([f"user_col={self.ctx.user_col} item_col={self.ctx.item_col}"]
+              if self.ctx.task_type == "rec" else []),
             "source_tables:",
         ]
         for table_name in self.ctx.source_tables():
@@ -447,12 +681,20 @@ class TreeAgent:
             summary_text=summary,
             required_ops_text=required_ops_text,
             target_schema_text=self.target_schema.render(),
-            op_descriptions=format_op_descriptions(self.ctx.task_type, mandatory_ops=mandatory_ops),
+            op_descriptions=format_op_descriptions(self.ctx.task_type, mandatory_ops=mandatory_ops,
+                                                  rich_guidance=self.rich_guidance,
+                                                  target_col=self.ctx.target_col),
             obs_text=observation,
             max_chain_len=self.max_chain_len,
             max_explore_turn=self.max_explore_turn,
         ) + '\n' + self._revision_hint()
-        return [{"role": "system", "content": SYSTEM_TREE_SEARCH}, {"role": "user", "content": user}]
+        system = SYSTEM_TREE_SEARCH
+        if self.action_protocol:
+            system += ("\nPut reasoning and any quoted/example paths entirely inside <plan>...</plan> "
+                       "or <think>...</think>. Outside those blocks emit exactly one standalone action. "
+                       "End a new concrete chain with </execute>, or copy an already materialized path "
+                       "inside both <answer> and </answer> tags. Do not append prose after the action.")
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
     def _parent(self, path: Optional[str]) -> tuple[Optional[SearchNode], Optional[str]]:
         if path is None:
@@ -473,7 +715,8 @@ class TreeAgent:
 
     def _resolve_expansion(self, chain: str) -> tuple[SearchNode, list[PipelineStep]]:
         full_steps = chain_to_steps(
-            chain, self.ctx, self._rng, strict_instances=True
+            chain, self.ctx, self._rng, strict_instances=True,
+            strict_selection=self.strict_selection,
         )
         for prefix_len in range(len(full_steps), -1, -1):
             parent = self.tree.find_by_steps(full_steps[:prefix_len])
@@ -493,11 +736,40 @@ class TreeAgent:
     def _pipeline_for_node(self, node: SearchNode) -> Pipeline:
         if node.node_id in self.repaired_candidates:
             return self.repaired_candidates[node.node_id]['pipeline'].copy()
+        if not node.accumulated_steps:
+            return Pipeline(sources=[{'id': 's0', 'table': self.ctx.primary_table}], train_prev=['s0'])
         pipe = Pipeline(steps=copy.deepcopy(node.accumulated_steps))
         if self.shared_repair:
             return Pipeline.from_yaml(pipe.to_yaml())
         assign_dag_structure(pipe, self.ctx, self._rng)
         return pipe
+
+    def _materialized_candidate(self, node):
+        item = self.repaired_candidates.get(node.node_id)
+        if item is None:
+            return node
+        if item.get('effective_node_id'):
+            return self.tree.nodes[item['effective_node_id']]
+        effective = item['pipeline'].copy()
+        source_tables = {s['id']: s['table'] for s in effective.sources}
+        for step in effective.steps:
+            if step.op != 'JoinTable':
+                continue
+            secondary = [source_tables[r] for r in step.prev[1:] if r in source_tables]
+            if step.params.get('method') == 'rec':
+                for table in secondary:
+                    if table in ('user', 'item'):
+                        step.params[table + '_df'] = '$' + table + '_df'
+            elif len(secondary) == 1:
+                step.params['aux_df'] = '$' + secondary[0] + '_df'
+        obs = self.sandbox.restore(item['snapshot'])
+        if canonical_path(node.accumulated_steps) == canonical_path(effective.steps):
+            return node
+        candidate = self.tree.add_repaired_candidate(node, effective.steps, item['snapshot'], obs.text)
+        item['effective_node_id'] = candidate.node_id
+        self.repaired_candidates[candidate.node_id] = item
+        self._validated_pipelines[candidate.node_id] = item['pipeline'].copy()
+        return candidate
 
     def _answer_errors(self, node: SearchNode) -> list[str]:
         if self.shared_repair and node.accumulated_steps:
@@ -559,6 +831,23 @@ class TreeAgent:
         return self._pipeline_for_node(self.tree.nodes[self.tree.root_id])  # type: ignore[index]
 
     def run(self) -> AgentRunResult:
+        from dppbench.operators.feature_engineering.select_feature import strict_selection_scope
+        with strict_selection_scope(self.strict_selection):
+            return self._run()
+
+    def _run(self) -> AgentRunResult:
+        try:
+            result = self._run_with_budget_recovery()
+            if self.candidate_archive is not None:
+                self.candidate_archive.event("termination", reason=result.termination_reason,
+                                             turns=result.n_turns, success=result.success)
+            return result
+        finally:
+            if self.candidate_archive is not None:
+                self.candidate_archive.event("search_end", errors=self.n_errors)
+                self.candidate_archive.save()
+
+    def _run_with_budget_recovery(self) -> AgentRunResult:
         try:
             return self._run_search()
         except BudgetExceededError as exc:
@@ -568,11 +857,13 @@ class TreeAgent:
                 raise
             turns = max((item.get('turn', 0) for item in self.transcript), default=0)
             self.transcript.append({'role': 'environment', 'content': str(exc), 'turn': turns})
+            pipeline = self._fallback_pipeline()
             return AgentRunResult(
-                pipeline=self._fallback_pipeline(),
+                pipeline=pipeline,
                 success=any(r['fitness'] is not None for r in self.candidate_scores.values()),
                 n_turns=turns, n_errors=self.n_errors, transcript=self.transcript,
                 tree=self.tree.to_dict(), solution_attempts=list(self.candidate_scores.values()),
+                termination_reason='budget_exhausted', no_legal_candidate=not bool(pipeline.steps),
             )
 
     def _run_search(self) -> AgentRunResult:
@@ -584,9 +875,13 @@ class TreeAgent:
         if self.downstream_evaluator is not None:
             messages[0]['content'] += (
                 '\nSearch objective: maximize sampled validation fitness (higher is better) under the shared budget. '
-                'A legal pipeline is only a candidate, not an instruction to stop. '
+                'A legal pipeline is an eligible candidate, not proof of optimality. '
                 'Use validation fitness and training errors to compare and revise distinct legal paths. '
-                'Do not repeatedly finalize the first candidate; explore alternative operators or parameters.'
+                'Evaluate a baseline first, then compare distinct feature transformations or parameter choices. '
+                'Schema completion is not evidence that validation performance is optimal. '
+                'Automatic mandatory completion is not a new experiment. '
+                'You may continue comparing candidates or explicitly finish with <answer>PATH</answer>; '
+                'a successful answer selects the best scored candidate and ends this run.'
             )
         final_pipeline = None
         turn = 0
@@ -595,6 +890,13 @@ class TreeAgent:
             if self.n_errors >= self.max_err_cnt:
                 turn -= 1
                 break
+            if self._reset_messages:
+                # Retain the contract and latest real state, not repeated invalid model reasoning.
+                latest = ({"role": "user", "content": self._compact_feedback}
+                          if self._compact_feedback is not None else messages[-1])
+                messages = messages[:2] + [latest]
+                self._reset_messages = False
+                self._compact_feedback = None
             try:
                 response = self.llm.chat(messages)
             except BudgetExceededError as exc:
@@ -610,7 +912,11 @@ class TreeAgent:
                 continue
             messages.append({"role": "assistant", "content": response})
             self.transcript.append({"role": "assistant", "content": response, "turn": turn})
-            action = parse_response(response)
+            action = parse_response(response, strict_surface=self.strict_response_parse)
+            if hasattr(self.llm, "record_parse_outcome"):
+                self.llm.record_parse_outcome(action)
+            if self.candidate_archive is not None:
+                self.candidate_archive.event("proposal", turn=turn, kind=action.kind)
             turns_left = self.max_explore_turn - turn
 
             if action.kind not in ("expand", "answer"):
@@ -620,6 +926,7 @@ class TreeAgent:
                     turns_left,
                 )
                 feedback += "\n" + self._revision_hint()
+                feedback += self._failure_feedback(protocol_diagnostic(response), response, turn)
                 messages.append({"role": "user", "content": feedback})
                 self._record_feedback(feedback, turn)
                 if self.n_errors >= self.max_err_cnt:
@@ -633,6 +940,7 @@ class TreeAgent:
                 if parent_error:
                     self.n_errors += 1
                     feedback = render_protocol_error(parent_error, turns_left)
+                    feedback += self._failure_feedback(parent_error, action.chain_str, turn)
                     messages.append({"role": "user", "content": feedback})
                     self._record_feedback(feedback, turn)
                     continue
@@ -642,9 +950,13 @@ class TreeAgent:
                 if not errors:
                     if self.downstream_evaluator is not None:
                         self._validated_pipelines[parent.node_id] = self._pipeline_for_node(parent)
-                        feedback = self._downstream_feedback(parent)
+                        feedback = self._downstream_feedback(parent, allow_recovery=not self.state_consistency)
                         messages.append({'role': 'user', 'content': feedback})
                         self._record_feedback(feedback, turn)
+                        if any(r['fitness'] is not None for r in self.candidate_scores.values()):
+                            parent.is_terminal = True
+                            final_pipeline = self._fallback_pipeline()
+                            break
                         continue
                     parent.is_terminal = True
                     final_pipeline = self._pipeline_for_node(parent)
@@ -657,6 +969,7 @@ class TreeAgent:
                     error="Target schema or pipeline contract not satisfied: " + "; ".join(errors),
                     turn_left=turns_left,
                 ) + '\n' + self._revision_hint()
+                feedback += self._failure_feedback("; ".join(errors), action.chain_str, turn)
                 messages.append({"role": "user", "content": feedback})
                 self._record_feedback(feedback, turn)
                 continue
@@ -668,7 +981,15 @@ class TreeAgent:
                 existing, _ = self._parent(action.chain_str)
                 if existing is not None and existing.node_id in self._validated_pipelines:
                     if self.downstream_evaluator is not None:
+                        if self.state_consistency:
+                            existing = self._materialized_candidate(existing)
+                            obs = self.sandbox.restore(existing.snapshot)
+                            self.tree.set_cursor(existing.node_id)
                         feedback = self._downstream_feedback(existing)
+                        if self.state_consistency and self.tree.cursor_id == existing.node_id:
+                            feedback += (
+                                "\nCurrent materialized path: " + canonical_path(existing.accumulated_steps)
+                                + "\nCurrent observation:\n" + obs.text)
                         messages.append({'role': 'user', 'content': feedback})
                         self._record_feedback(feedback, turn)
                         continue
@@ -686,6 +1007,7 @@ class TreeAgent:
                     steps = chain_to_steps(
                         action.chain_str or "", self.ctx, self._rng,
                         strict_instances=True,
+                        strict_selection=self.strict_selection,
                     )
                 else:
                     parent, steps = self._resolve_expansion(action.chain_str or "")
@@ -706,6 +1028,7 @@ class TreeAgent:
                     turn_left=turns_left,
                 )
                 feedback += "\n" + self._revision_hint()
+                feedback += self._failure_feedback(str(exc), action.chain_str, turn)
                 messages.append({"role": "user", "content": feedback})
                 self._record_feedback(feedback, turn)
                 continue
@@ -732,10 +1055,16 @@ class TreeAgent:
                 except BudgetExceededError as exc:
                     self.transcript.append({"role": "environment", "content": str(exc), "turn": turn})
                     break
+            if not failure and not candidate_errors:
+                cursor = self._materialized_candidate(cursor)
+                self.tree.set_cursor(cursor.node_id)
+                observed = self.sandbox.restore(cursor.snapshot)
+            else:
+                observed = result.obs if result and result.success else None
             feedback = render_execute(
                 parent_path=canonical_path(parent.accumulated_steps),
                 executed_path=canonical_path(cursor.accumulated_steps),
-                obs_text=result.obs.text if result and result.success and result.obs else "",
+                obs_text=observed.text if observed else "",
                 error=failure,
                 turn_left=turns_left,
                 remaining_required_ops=sorted(
@@ -748,6 +1077,8 @@ class TreeAgent:
             if failure:
                 self.n_errors += 1
             elif candidate_errors:
+                if self.error_recovery:
+                    self.n_errors += 1
                 feedback += "\nCandidate contract errors: " + "; ".join(candidate_errors)
             else:
                 if self.downstream_evaluator is not None:
@@ -756,6 +1087,8 @@ class TreeAgent:
                     feedback += "\nCandidate validated. Finish with <answer>" + canonical_path(cursor.accumulated_steps) + "</answer>."
             if failure or candidate_errors:
                 feedback += "\n" + self._revision_hint()
+                feedback += self._failure_feedback(
+                    failure or "; ".join(candidate_errors), action.chain_str, turn)
             messages.append({"role": "user", "content": feedback})
             self._record_feedback(feedback, turn)
             if self.n_errors >= self.max_err_cnt:
@@ -766,7 +1099,14 @@ class TreeAgent:
             final_pipeline = self._fallback_pipeline()
         if self.downstream_evaluator is not None:
             success = any(r['fitness'] is not None for r in self.candidate_scores.values())
-        reason = 'error_limit' if self.n_errors >= self.max_err_cnt else 'turn_limit' if turn >= self.max_explore_turn else 'completed_or_budget_stop'
+        if any(n.is_terminal for n in self.tree.nodes.values()):
+            reason = 'model_answer'
+        elif self.n_errors >= self.max_err_cnt:
+            reason = 'error_limit'
+        elif turn >= self.max_explore_turn:
+            reason = 'turn_limit'
+        else:
+            reason = 'completed_or_budget_stop'
         return AgentRunResult(
             pipeline=final_pipeline,
             success=success,

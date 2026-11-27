@@ -157,11 +157,19 @@ def prepare_validation(data):
     ratio, seed = float(train_cfg.get('val_ratio', .1)), int(train_cfg.get('seed', 42))
     if not 0 < ratio < 1:
         raise ValueError('Recommendation val_ratio must be strictly between 0 and 1')
-    frame = data.interaction_df.copy()
+    from baselines.common.budget import memory_checkpoint
+    memory_checkpoint("rec.partition.begin")
+    frame = data.interaction_df
     if '__split__' not in frame:
-        frame['__split__'] = 'train'
-    pool = frame.loc[frame.__split__.eq('train')].reset_index(drop=True)
-    other = frame.loc[~frame.__split__.eq('train')]
+        frame = frame.assign(__split__='train')
+    training_mask = frame.__split__.eq('train')
+    if training_mask.all():
+        # The frozen pool is already all training rows; do not duplicate its full width.
+        pool = frame if frame.index.equals(pd.RangeIndex(len(frame))) else frame.reset_index(drop=True)
+        other = frame.iloc[:0]
+    else:
+        pool = frame.loc[training_mask].reset_index(drop=True)
+        other = frame.loc[~training_mask]
     target = cfg.get('feature', {}).get('target_col')
     columns = [data._user_id_col, data._item_id_col, cfg.get('feature', {}).get('time_col', 'timestamp')]
     required = getattr(data, 'SPLIT_PROTOCOL', None)
@@ -173,6 +181,7 @@ def prepare_validation(data):
     labels = pool[target] if target in pool else pd.Series(np.zeros(len(pool)))
     identity_cols = [c for c in columns + [target] if c in pool]
     input_sha = _sha(pd.util.hash_pandas_object(pool[identity_cols].astype('string'), index=False).to_numpy().tobytes())
+    memory_checkpoint("rec.partition.identity_hashed")
     if version == GROUP_VERSION:
         if target not in pool:
             raise ValueError('Event-group split requires an explicitly configured observed target')
@@ -246,12 +255,20 @@ def prepare_validation(data):
     # History is a separate observation pool in every phase, including final.
     # Query sampling/cleaning does not turn Val/test into training observations.
     if set(columns).issubset(pool):
-        data._rec_history_reference = pool.iloc[tr][columns].assign(__split__='train').copy()
+        data._rec_history_reference = pool[columns].iloc[tr].assign(__split__='train')
         audit['history_reference_sha256'] = _sha(pd.util.hash_pandas_object(
             data._rec_history_reference[columns].astype('string'), index=False).to_numpy().tobytes())
-    data.interaction_df = pd.concat([pool.iloc[tr].assign(__split__='train'), pool.iloc[va].assign(__split__='val'), other], ignore_index=True)
+    memory_checkpoint("rec.partition.history_ready")
+    ordered = pool.iloc[np.concatenate([tr, va])].reset_index(drop=True)
+    split_names = np.empty(len(ordered), dtype=object)
+    split_names[:len(tr)] = 'train'
+    split_names[len(tr):] = 'val'
+    ordered['__split__'] = split_names
+    data.interaction_df = (pd.concat([ordered, other], ignore_index=True)
+                           if len(other) else ordered)
     data._validation_prepared = True
     data.partition_audit_ = copy_audit(audit)
+    memory_checkpoint("rec.partition.ready")
 
 
 def copy_audit(audit):
@@ -275,7 +292,7 @@ def select_queries(data, train_limit=None, val_limit=None):
                 raise ValueError('Search query limits must be positive')
             if part == 'val':
                 from sklearn.model_selection import train_test_split
-                labels = frame.iloc[positions][target] if target in frame else None
+                labels = frame[target].iloc[positions] if target in frame else None
                 classes = labels.nunique() if labels is not None else 0
                 can_stratify = (classes > 1 and labels.value_counts().min() >= 2
                                 and limit >= classes and len(positions) - limit >= classes)
@@ -283,7 +300,7 @@ def select_queries(data, train_limit=None, val_limit=None):
                     random_state=state['audit']['seed'], stratify=labels if can_stratify else None)
                 val_policy = 'seeded stratified rows within fixed Val' if can_stratify else 'seeded rows within fixed Val; stratification infeasible at unchanged budget'
             else:
-                positions = frame.iloc[positions].sort_values(time, kind='stable').tail(limit).index.to_numpy()
+                positions = frame[time].iloc[positions].sort_values(kind='stable').tail(limit).index.to_numpy()
         selected.extend(positions)
     selected = np.asarray(selected, dtype=np.int64)
     active = data._rec_active_positions[selected]

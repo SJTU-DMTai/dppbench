@@ -86,33 +86,33 @@ dag:
         """Query a separate, label-free training context without sampling it away."""
         if "__split__" in train and not train["__split__"].eq("train").all():
             raise ValueError('CreateSequence reference history must contain training events only')
-        # Events at the same timestamp are not assumed to have an observable order.
-        import bisect
         df = df.copy()
         sequences = [[] for _ in range(len(df))]
         positions = {}
         from dppbench.rec_time_context import EVENT_CONTEXT, original_queries
         users, query_times = original_queries(df, self.user_col, self.time_col)
-        # Also support transform(frame) when a previous public operator has
-        # preserved context but no separate full-training reference was passed.
+        columns = list(dict.fromkeys([self.user_col, self.item_col, self.time_col]))
+        history_frame = train[columns].copy()
         if EVENT_CONTEXT in train:
-            train = train.copy()
             history_users, history_times = original_queries(train, self.user_col, self.time_col)
-            train[self.user_col] = history_users
-            train[self.time_col] = history_times
+            history_frame[self.user_col] = history_users
+            history_frame[self.time_col] = history_times
+        if history_frame[self.time_col].isna().any():
+            raise ValueError("CreateSequence requires non-null training timestamps")
         for pos, uid in enumerate(users):
             positions.setdefault(uid, []).append(pos)
-        for uid, history in train.groupby(self.user_col, sort=False, dropna=False):
+        history_frame = history_frame.loc[history_frame[self.user_col].isin(positions)]
+        for uid, history in history_frame.groupby(self.user_col, sort=False, dropna=False):
+            query_positions = positions.get(uid, [])
+            if not query_positions:
+                continue
             history = history.sort_values(self.time_col, kind="stable")
-            if history[self.time_col].isna().any():
-                raise ValueError("CreateSequence requires non-null training timestamps")
-            times = history[self.time_col].tolist()
+            times = np.asarray(history[self.time_col].tolist(), dtype=object)
             items = history[self.item_col].tolist()
-            for pos in positions.get(uid, []):
-                when = query_times[pos]
-                if pd.isna(when):
-                    continue
-                stop = bisect.bisect_left(times, when)
+            valid_positions = [pos for pos in query_positions if not pd.isna(query_times[pos])]
+            # Strictly earlier events only, including when timestamps are tied.
+            stops = np.searchsorted(times, [query_times[pos] for pos in valid_positions], side='left')
+            for pos, stop in zip(valid_positions, stops):
                 sequences[pos] = items[max(0, stop-self.max_len):stop]
         df[self.seq_col] = sequences
         return df.reset_index(drop=True)

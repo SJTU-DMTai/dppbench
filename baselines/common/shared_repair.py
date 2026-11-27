@@ -66,7 +66,7 @@ def complete_pipeline(pipeline, ctx, seed=42, max_len=10):
             step.prev = [primary]
             for table in refs:
                 if table not in sources:
-                    source = {'id': allocate('repair_source'), 'table': table}
+                    source = {'id': allocate('s'), 'table': table}
                     result.sources.append(source)
                     sources[table] = source['id']
                 step.prev.append(sources[table])

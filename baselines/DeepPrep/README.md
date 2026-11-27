@@ -8,8 +8,8 @@ out of scope; `rl_trainer.py` remains a non-functional placeholder.
 
 | Aspect | Implementation |
 |---|---|
-| Model action | `<plan>` followed by exactly one `<expand>` or `<answer>` |
-| Environment action | `<execute>` is generated only by the sandbox |
+| Model action | Native concrete chain ending in `</execute>`, or one `<expand>` / `<answer>` |
+| Environment action | Structured execution feedback; model claims never substitute for real execution |
 | Tree state | Materialized table-set snapshot per node |
 | Tree edge | One successfully executed operator instance |
 | Parent selection | Full root-to-node path including parameters |
@@ -17,7 +17,7 @@ out of scope; `rl_trainer.py` remains a non-functional placeholder.
 | Termination | Budget-limited candidate comparison in task-metric mode; validated answer in schema-only mode |
 | Search feedback | Schema, execution/training errors, and sampled validation fitness |
 | Downstream metric | Fixed-parameter training on up to 10,000 sampled rows; no HPO or standard-test scoring during search |
-| Finalization | DAG metadata assignment and hard validation; no semantic repair |
+| Finalization | Hard validation of the materialized effective DAG; shared mandatory completion is logged |
 
 The default task-metric-feedback mode is a DPPBench adaptation, not schema-only paper
 inference. It reuses the shared search evaluator, caches candidate scores, and
@@ -50,15 +50,27 @@ Important defaults:
 | `llm_backend` | `local` |
 | `temperature` | `0.01` |
 | `top_p` | `1.0` |
-| `max_explore_turn` | `5` |
-| `downstream_feedback` | `false` (deprecated compatibility key) |
+| `max_explore_turn` | `10` |
+| `downstream_feedback` | `true` (sampled validation adaptation) |
+
+Ordinary runs disable the unsuccessful experimental enhancements:
+`repetition_recovery=False`, `action_protocol=False`, `rich_guidance=False`.
+These opt-in implementations remain solely for reproducible ablations.
+Strict operator/feature-selection validation, transactional execution,
+materialized-state consistency, candidate archive/input feedback and generation
+diagnostics remain enabled. `strict_response_parse=True` independently masks
+explicit quoted/fenced examples and unfinished reasoning before parsing actions.
+This does not turn malformed final-answer prose or repeated actions into a valid
+answer. The shared client and Sandbox keep their existing defaults for BAT.
 
 ## Outputs
 
-`best_pipeline.yaml` is the exact agent-selected path with only deterministic
-DAG IDs/edges attached. `agent_log.json` records checkpoint and generation
+`best_pipeline.yaml` is the selected effective pipeline, including any logged
+mandatory completion. `agent_log.json` records checkpoint and generation
 settings plus the complete assistant/environment transcript. `tree.json`
 stores parameterized paths and all materialized tree nodes.
+`llm_generations.jsonl` records call progress, host timings, token counts,
+finish reasons and parser outcomes as the run proceeds.
 
 ## Verification
 

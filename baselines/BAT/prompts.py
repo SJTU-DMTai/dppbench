@@ -141,7 +141,7 @@ Execution result:
 {obs_after_exec}
 Execution error: {exec_error}
 Downstream validation-training error: {downstream_error}
-Validation AUC: {downstream_fitness}
+Validation fitness (higher is better; error metrics are negated): {downstream_fitness}
 Validation metrics: {downstream_metrics}
 Fix the downstream error as well as schema problems. Encode all object columns
 with LabelEncode(cols=None) when supported; do not enumerate hundreds of names.

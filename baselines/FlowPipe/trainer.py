@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import os
 import random
+import time
+from baselines.common.search_diagnostics import append_record
 
 
 class FlowPipeTrainer:
@@ -56,6 +58,7 @@ class FlowPipeTrainer:
                 for _ in range(self.trajectories_per_combo):
                     if getattr(env.evaluator, 'evaluation_budget_exhausted', False) is True:
                         break
+                    episode_started = time.monotonic()
                     env.reset()
                     reward, trajectory = self.agent.sample_trajectory(env)
                     rewards.append(reward)
@@ -67,12 +70,23 @@ class FlowPipeTrainer:
                         'success': trajectory.get('success', False),
                         'fitness': trajectory.get('fitness'), 'metrics': trajectory.get('metrics', {}),
                         'error_messages': trajectory.get('error_messages', []),
+                        'pipeline_hash': env.current_pipeline().hash(),
+                        'action_entropies': trajectory.get('action_entropies', []),
+                        'seconds': time.monotonic()-episode_started,
                     })
+                    item = self.candidates[-1]
+                    append_record(os.path.join(self.output_dir, "policy_episodes.jsonl"),
+                                  {key: value for key, value in item.items() if key not in ("pipeline", "metrics")})
+                update_started = time.monotonic()
                 update_losses = self.agent.learn_from_batch(
                     trajectory_pool, self.updates_per_combo, self.trajectory_batch_size,
                 )
                 losses.extend(update_losses)
                 self.optimizer_updates += len(update_losses)
+                append_record(os.path.join(self.output_dir, "policy_updates.jsonl"),
+                              {"epoch": epoch+1, "losses": update_losses,
+                               "optimizer_updates": self.optimizer_updates,
+                               "seconds": time.monotonic()-update_started})
                 combo_counter += 1
                 if combo_counter % self.checkpoint_interval == 0:
                     self.agent.save(os.path.join(self.output_dir, f"combo_{combo_counter}_gfn.pt"))

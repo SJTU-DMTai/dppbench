@@ -32,6 +32,8 @@ class Evaluator:
         self.metric_key = "auc"
         self.n_unique_evaluations = 0
         self.evaluation_budget_exhausted = False
+        self.best_pipeline = None
+        self.best_result = None
         self.frame = pd.DataFrame({"x": [1., 2., 3., 4.], "target": [0, 1, 0, 1]})
         self._executor = SimpleNamespace(get_model_config=lambda: {"model": "LightGBM"}, cleanup=lambda: None)
 
@@ -50,7 +52,11 @@ class Evaluator:
 
     def evaluate(self, pipeline):
         self.n_unique_evaluations += 1
-        return EvaluationResult(.7, True, {"auc": .7}, None, .01)
+        result = EvaluationResult(.7, True, {"auc": .7}, None, .01)
+        if self.best_result is None or result.fitness > self.best_result.fitness:
+            self.best_pipeline = pipeline.copy()
+            self.best_result = result
+        return result
 
 
 def context(name="toy", numeric=True):
@@ -63,6 +69,21 @@ class BaselineTrainingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)
+
+    def test_evaluator_tracks_best_candidate_without_aliasing(self):
+        evaluator = Evaluator()
+        self.assertIsNone(evaluator.best_result)
+        self.assertIsNone(evaluator.best_pipeline)
+        pipeline = Pipeline([PipelineStep("HandleMV")])
+        result = evaluator.evaluate(pipeline)
+        self.assertIs(evaluator.best_result, result)
+        self.assertIsNot(evaluator.best_pipeline, pipeline)
+        self.assertEqual(evaluator.best_pipeline.hash(), pipeline.hash())
+        pipeline.steps.clear()
+        self.assertEqual(evaluator.best_pipeline.op_names(), ["HandleMV"])
+        evaluator.evaluate(Pipeline([]))
+        self.assertIs(evaluator.best_result, result)
+        self.assertEqual(evaluator.best_pipeline.op_names(), ["HandleMV"])
 
     def test_global_ctx_actions_survive_schema_changes(self):
         a = PipelineEnv(Evaluator(), context(), device="cpu")
@@ -254,6 +275,10 @@ class BaselineTrainingTests(unittest.TestCase):
         self.assertGreater(first.n_unique_evaluations, 0)
         self.assertGreater(second.n_unique_evaluations, 0)
         self.assertGreater(result["training_stats"]["logical_optimizer_steps"], 0)
+        self.assertEqual(result["training_stats"]["frames"], 16)
+        self.assertTrue(result["policy_updates"])
+        self.assertTrue(result["policy_updates"][-1]["logical_mode_losses"])
+        self.assertTrue(all(record.pipeline_hash for record in result["history"]))
         self.assertFalse(torch.equal(before, agent.logical_model.network.context_gate))
 
     def test_ctx_runner_modes(self):

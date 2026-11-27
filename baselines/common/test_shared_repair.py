@@ -12,6 +12,23 @@ class SharedRepairTest(unittest.TestCase):
                                           configured_target_col='target', configured_id_col='id')
         return ctx
 
+    def test_added_sources_obey_executor_contract_and_avoid_op_ids(self):
+        from dppbench.dataset import BaseData
+        ctx = self.context()
+        ctx.secondary_tables = ['lookup']
+        ctx.tables['lookup'] = TableContext('lookup', 'secondary', dtypes={'id': 'int64'},
+            join_keys_to_primary=[{'primary': 'id', 'secondary': 'id'}])
+        pipeline = Pipeline([PipelineStep('HandleMV', id='s1', prev=['s0'])],
+                            sources=[{'id': 's0', 'table': 'main'}], train_prev=['s1'])
+        effective, _ = complete_pipeline(pipeline, ctx)
+        self.assertEqual(effective.sources, [{'id': 's0', 'table': 'main'}, {'id': 's2', 'table': 'lookup'}])
+        dataset = object.__new__(BaseData)
+        ids, _ = dataset._relation_dag_sources({'sources': effective.sources}, {'main': None, 'lookup': None})
+        self.assertEqual(ids, ['s0', 's2'])
+        self.assertTrue(check_pipeline(effective, ctx).valid)
+        self.assertEqual(complete_pipeline(effective, ctx)[0].hash(), effective.hash())
+        self.assertEqual(pipeline.steps[0].prev, ['s0'])
+
     def test_preserves_instances_and_dag_and_is_idempotent(self):
         ctx = self.context()
         pipeline = Pipeline(steps=[PipelineStep('HandleMV', params={'cols': ['x']}, id='a', prev=['s']),

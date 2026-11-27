@@ -4,7 +4,10 @@ from __future__ import annotations
 import os
 import random
 import math
+import time
+from pathlib import Path
 from baselines.common.search_reward import fitness_to_reward
+from baselines.common.search_diagnostics import append_record
 
 from baselines.common.pipeline import finalize_pipeline
 
@@ -64,12 +67,27 @@ class CrossTaskPretrainer:
     def train(
         self, checkpoint_path: str, *, held_out_tasks: list[str] | None = None,
         training_mode: str = "cross_task_offline",
+        max_unique_evaluations: int | None = None,
     ) -> dict:
+        if max_unique_evaluations is not None and max_unique_evaluations < 0:
+            raise ValueError("Phase evaluation allowance must be nonnegative")
+        Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
         episode_count = 0
+        initial_counts = {id(env.evaluator): getattr(env.evaluator, "n_unique_evaluations", 0)
+                          for env in self.environments}
+        stop_reason = "frame_budget"
         while self.trainer.frames < self.frames:
             env = self.environments[episode_count % len(self.environments)]
             if getattr(env.evaluator, 'evaluation_budget_exhausted', False) is True:
+                stop_reason = "evaluation_budget"
                 break
+            evaluators = {id(item.evaluator): item.evaluator for item in self.environments}
+            used = sum(getattr(item, "n_unique_evaluations", 0)-initial_counts[key]
+                       for key, item in evaluators.items())
+            if max_unique_evaluations is not None and used >= max_unique_evaluations:
+                stop_reason = "phase_evaluation_allowance"
+                break
+            started = time.monotonic()
             epsilon = self.agent.epsilon(self.trainer.frames, *self.epsilon_parameters)
             episode = env.episode(self.agent, epsilon=epsilon)
             executable, report = finalize_pipeline(
@@ -87,6 +105,15 @@ class CrossTaskPretrainer:
                 episode["logical_action"], reward,
             )
             episode_count += 1
+            append_record(Path(checkpoint_path).with_name("policy_episodes.jsonl"), {
+                "episode": episode_count, "frames": self.trainer.frames,
+                "hash": executable.hash(), "valid": report.valid, "epsilon": epsilon,
+                "fitness": result.fitness if result is not None else None,
+                "success": bool(result is not None and result.success),
+                "error": result.error if result is not None else "; ".join(report.errors),
+                "seconds": time.monotonic()-started,
+                "unique_evaluations": getattr(env.evaluator, "n_unique_evaluations", 0),
+            })
         os.makedirs(os.path.dirname(os.path.abspath(checkpoint_path)), exist_ok=True)
         self.agent.save(checkpoint_path, provenance={
             "training_mode": training_mode,
@@ -95,6 +122,8 @@ class CrossTaskPretrainer:
             "frames": self.trainer.frames,
         })
         return {"frames": self.trainer.frames, "episodes": episode_count, "checkpoint": checkpoint_path,
+                "requested_frames": self.frames, "stop_reason": stop_reason,
+                "phase_max_unique_evaluations": max_unique_evaluations,
                 **self.trainer.training_statistics()}
 
 

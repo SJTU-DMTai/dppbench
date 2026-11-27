@@ -30,6 +30,8 @@ def parse_args():
     p.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
     p.add_argument("--retry_from", nargs="+", type=Path, default=[],
                    help="Retry failed task_end entries; later runs override earlier completed entries")
+    p.add_argument('--resume_incomplete', action='store_true',
+                   help='With --retry_from, also run tasks without a completed task_end; skip successful tasks')
     p.add_argument("--data_dir", type=Path, default=ROOT / "dppbench/tasks")
     p.add_argument("--output_dir", type=Path, default=ROOT / "outputs" / datetime.now().strftime("llm_all_tasks_%Y%m%d_%H%M%S"))
     p.add_argument("--qwen3_model_path", type=Path, default=ROOT / "ckpts/Qwen3-8B")
@@ -49,10 +51,12 @@ def parse_args():
                    help='Shared completion for BAT/DeepPrep/LLMAutoDP (enabled by default)')
     p.add_argument("--max_llm_calls", type=int, default=100)
     p.add_argument("--max_memory_mb", type=int, default=71680)
+    p.add_argument("--high_memory_concurrency", type=int, default=1,
+                   help="Maximum simultaneous high-host-memory tasks within this launcher; not a hard RAM limit")
     p.add_argument("--task_memory_mb", nargs="*", default=["yelp=163840"], metavar="TASK=MB",
                    help="Per-task host RAM limit; Yelp defaults to 160 GiB, GPU limit is unchanged")
-    p.add_argument('--method_task_memory_mb', nargs='*', default=['HAIPipe:yelp=229376'],
-                   metavar='METHOD:TASK=MB', help='Method-specific host RAM overrides; HAIPipe Yelp defaults to 224 GiB')
+    p.add_argument('--method_task_memory_mb', nargs='*', default=['HAIPipe:yelp=229376', 'FlowPipe:yelp=196608'],
+                   metavar='METHOD:TASK=MB', help='Host RAM overrides; HAIPipe Yelp 224 GiB, FlowPipe Yelp 192 GiB')
     p.add_argument("--max_gpu_memory_mb", type=int, default=71680)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--heartbeat_seconds", type=int, default=60, help="Process and output-log heartbeat interval")
@@ -161,7 +165,8 @@ def main():
     if not args.seeds or len(set(args.seeds)) != len(args.seeds):
         raise ValueError("Seeds must be nonempty and unique")
     if min(args.threads, args.heartbeat_seconds, args.max_pipeline_len, args.max_evaluations, args.max_llm_calls,
-           args.max_memory_mb, args.max_gpu_memory_mb, args.policy_max_evaluations) <= 0:
+           args.max_memory_mb, args.max_gpu_memory_mb, args.policy_max_evaluations,
+           args.high_memory_concurrency) <= 0:
         raise ValueError("Budgets and threads must be positive")
     if args.small_n < 0:
         raise ValueError("small_n must be nonnegative")
@@ -182,6 +187,8 @@ def main():
             raise ValueError(f'Invalid method/task memory override: {item}')
         method_limits[key] = int(value)
     args.method_task_memory_mb = method_limits
+    if args.resume_incomplete and not args.retry_from:
+        raise ValueError('--resume_incomplete requires --retry_from')
     completed = {}
     for source in args.retry_from:
         for line in (source / "events.jsonl").read_text().splitlines():
@@ -191,9 +198,10 @@ def main():
             if record.get("event") == "task_end":
                 completed[(record["baseline"], record["seed"], record["task"])] = bool(record["success"])
     plan = [(method, seed, task) for method in methods for seed in args.seeds for task in args.tasks
-            if not args.retry_from or completed.get((method, seed, task)) is False]
+            if not args.retry_from or completed.get((method, seed, task)) is False
+            or args.resume_incomplete and (method, seed, task) not in completed]
     if not plan:
-        print("No failed tasks selected; nothing to run", flush=True)
+        print("No tasks require retry or resumption; nothing to run", flush=True)
         return 0
     if args.dry_run:
         assignment = dict(zip(methods, gpus))
@@ -276,7 +284,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    high_memory_slot = threading.Semaphore(1)
+    high_memory_slot = threading.BoundedSemaphore(args.high_memory_concurrency)
 
     def worker(method, gpu):
         env = os.environ.copy()

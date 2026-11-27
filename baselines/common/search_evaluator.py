@@ -14,6 +14,8 @@ from typing import Optional
 import pickle
 import json
 import os
+import tempfile
+import time
 
 from baselines.common.evaluator import EvaluationResult, PipelineEvaluator
 from baselines.common.budget import Budget
@@ -50,6 +52,9 @@ class SearchPipelineEvaluator(PipelineEvaluator):
         self.seed = int(seed)
         self._search_snapshot = None
         self._search_snapshot_key = None
+        self.diagnostics_path = None
+        self.diagnostic_counts = {"score_requests": 0, "score_cache_hits": 0,
+                                  "prefix_requests": 0, "prefix_seconds": 0.0}
 
         # Patch the executor so each `data.load_data()` call subsamples.
         self._orig_make_data_instance = self._executor._make_data_instance
@@ -58,18 +63,67 @@ class SearchPipelineEvaluator(PipelineEvaluator):
 
     def release_search_data(self):
         """Discard snapshot and break the search loader callback cycle."""
-        self._search_snapshot = None
-        self._search_snapshot_key = None
+        self._discard_search_snapshot()
         self._executor._make_data_instance = self._orig_make_data_instance
         self._executor.clear_data_cache()
+
+    def _discard_search_snapshot(self):
+        snapshot = self._search_snapshot
+        self._search_snapshot = None
+        self._search_snapshot_key = None
+        if snapshot is not None:
+            snapshot.close()
+
+    @property
+    def search_snapshot_bytes(self):
+        snapshot = self._search_snapshot
+        return os.fstat(snapshot.fileno()).st_size if snapshot is not None else 0
+
+    def evaluate(self, pipeline, scoring_method=None):
+        from baselines.common.search_diagnostics import append_record
+        method = scoring_method or self.scoring_method
+        pipeline_hash = pipeline.hash()
+        hit = f"{method}:{pipeline_hash}" in self._cache
+        started = time.monotonic()
+        result = super().evaluate(pipeline, scoring_method)
+        self.diagnostic_counts["score_requests"] += 1
+        self.diagnostic_counts["score_cache_hits"] += int(hit)
+        append_record(self.diagnostics_path, {
+            "event": "score", "hash": pipeline_hash, "cache_hit": hit,
+            "success": result.success, "fitness": result.fitness, "error": result.error,
+            "seconds": time.monotonic()-started, "scoring_method": method,
+            "unique_evaluations": self.n_unique_evaluations,
+            "small_n": self.small_n,
+            "partition": (result.metrics.get("rec_protocol") or {}).get("partition"),
+        })
+        return result
+
+    def run_preprocessing(self, pipeline):
+        from baselines.common.search_diagnostics import append_record
+        started = time.monotonic()
+        error = None
+        frame = None
+        try:
+            frame = super().run_preprocessing(pipeline)
+            return frame
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            elapsed = time.monotonic()-started
+            self.diagnostic_counts["prefix_requests"] += 1
+            self.diagnostic_counts["prefix_seconds"] += elapsed
+            append_record(self.diagnostics_path, {
+                "event": "prefix", "hash": pipeline.hash(), "seconds": elapsed,
+                "shape": list(frame.shape) if frame is not None else None, "error": error,
+            })
 
     # ------------------------------------------------------------------
     def set_small_n(self, small_n: Optional[int]) -> None:
         """Toggle subsampling at runtime."""
         new_n = int(small_n) if small_n else 0
         self.small_n = new_n
-        self._search_snapshot = None
-        self._search_snapshot_key = None
+        self._discard_search_snapshot()
         if new_n > 0:
             self._executor._make_data_instance = self._patched_make_data_instance
         else:
@@ -92,21 +146,48 @@ class SearchPipelineEvaluator(PipelineEvaluator):
         original_load_std_test = getattr(data, "load_std_test_frozen", None)
 
         def patched_load_data(*args, **kwargs):
-            # Yelp has a projected frozen-data loader. Cache unprocessed state,
-            # never bound methods. Side tables are full by default for semantics.
             if self.data_name == "yelp":
-                key = (data.data_dir, small_n, seed, getattr(data, '_search_include_std_test', True),
+                from pathlib import Path
+                from dppbench.rec_partition import BOUNDARY_VERSION, GROUP_VERSION
+                directories = {Path(data.data_dir).resolve(), Path(data._std_test_dir(data.data_dir)).resolve()}
+                files = sorted({path for directory in directories for path in directory.rglob('*') if path.is_file()})
+                fingerprints = tuple((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                                     for path in files for stat in [path.stat()])
+                key = ('prepared_yelp_v1', BOUNDARY_VERSION, GROUP_VERSION, fingerprints,
+                       str(Path(data.data_dir).resolve()), small_n, seed,
+                       getattr(data, '_search_include_std_test', True),
+                       getattr(data, '_rec_training_only', False),
                        os.environ.get("DPPBENCH_YELP_SIDE_TABLE_SCOPE", "full"),
-                       json.dumps(data.model_cfg, sort_keys=True))
+                       json.dumps(data.model_cfg, sort_keys=True), pickle.dumps((args, kwargs)))
                 if self._search_snapshot_key != key:
+                    from baselines.common.budget import memory_checkpoint
+                    self._discard_search_snapshot()
+                    memory_checkpoint("yelp.snapshot.before_load")
                     original_load_data(*args, **kwargs)
-                    self._search_snapshot = pickle.dumps({
-                        k: v for k, v in vars(data).items() if not callable(v)
-                    }, protocol=pickle.HIGHEST_PROTOCOL)
+                    memory_checkpoint("yelp.snapshot.before_partition")
+                    # Fix the full frozen boundary before selecting queries; retain full training history.
+                    self._executor._restrict_rec_training(data)
+                    memory_checkpoint("yelp.snapshot.before_dump")
+                    # Keep the serialized copy on disk, not as a second resident bytes object.
+                    snapshot = tempfile.TemporaryFile(
+                        mode="w+b", dir=os.environ.get("DPPBENCH_SEARCH_SNAPSHOT_DIR"))
+                    try:
+                        pickle.dump({k: v for k, v in vars(data).items() if not callable(v)},
+                                    snapshot, protocol=pickle.HIGHEST_PROTOCOL)
+                        snapshot.flush()
+                        memory_checkpoint("yelp.snapshot.after_dump")
+                    except BaseException:
+                        snapshot.close()
+                        raise
+                    self._search_snapshot = snapshot
                     self._search_snapshot_key = key
                 else:
+                    from baselines.common.budget import memory_checkpoint
                     # pandas deep copies do not isolate lists in object cells.
-                    data.__dict__.update(pickle.loads(self._search_snapshot))
+                    memory_checkpoint("yelp.snapshot.before_restore")
+                    self._search_snapshot.seek(0)
+                    data.__dict__.update(pickle.load(self._search_snapshot))
+                    memory_checkpoint("yelp.snapshot.after_restore")
                 return data.interaction_df, data.user_df, data.item_df
             ret = original_load_data(*args, **kwargs)
             _subsample_data_inplace(data, small_n=small_n, seed=seed)

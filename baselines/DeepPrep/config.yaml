@@ -16,7 +16,7 @@ timeout: 600
 torch_dtype: bfloat16
 device_map: auto
 # Include error correction and answer; still capped by the shared LLM-call budget.
-max_explore_turn: 12
+max_explore_turn: 10
 # max_chain_len (default: 6): Maximum operator chain length.
 max_chain_len: 6
 # max_depth (default: 8): Maximum search tree depth.

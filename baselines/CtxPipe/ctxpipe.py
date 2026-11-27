@@ -183,6 +183,7 @@ class CtxPipe:
         )
         train_evaluator.set_evaluate_std_test(False)
         isolate_training_data(train_evaluator)
+        train_evaluator.diagnostics_path = os.path.join(self.output_dir, "search_events.jsonl")
         if self.fast_train:
             train_evaluator.set_fast_mode(True)
 
@@ -374,6 +375,8 @@ class CtxPipe:
             "best_fitness": best_fitness,
             "best_metrics": best_metrics,
             "training_stats": train_out['training_stats'],
+            "search_diagnostics": getattr(train_evaluator, "diagnostic_counts", {}),
+            "policy_updates": train_out.get("policy_updates", []),
             "training_mode": self.training_mode, "training_provenance": agent.provenance,
             "training_seconds": training_seconds,
             "final_pipeline_ops": [s.op for s in best_pipeline.steps],
@@ -391,6 +394,7 @@ class CtxPipe:
                     "trace": h.trace,
                     "logical_pipeline_id": h.logical_pipeline_id,
                     "logical_order": h.logical_order,
+                    "pipeline_hash": h.pipeline_hash,
                 }
                 for h in train_out["history"]
             ],

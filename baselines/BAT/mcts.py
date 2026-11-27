@@ -66,6 +66,10 @@ class MCTSSolver:
         early_stop_eps: float = 1e-3,
         seed: int = 42,
         verbose: bool = True,
+        candidate_archive=None,
+        search_mode: str = "native",
+        state_consistency: bool = True,
+        strict_selection: bool = True,
     ) -> None:
         self.llm = llm
         self.ctx = ctx
@@ -81,6 +85,12 @@ class MCTSSolver:
         self.rng = random.Random(seed)
         self.verbose = bool(verbose)
         self.previous_pipeline_texts: list[str] = []
+        self.candidate_archive = candidate_archive
+        self.state_consistency = state_consistency
+        self.strict_selection = strict_selection
+        if search_mode not in ("native", "validation"):
+            raise ValueError("BAT search_mode must be native or validation")
+        self.search_mode = search_mode
 
     # ------------------------------------------------------------------
     def _log(self, *a, **kw) -> None:
@@ -99,6 +109,8 @@ class MCTSSolver:
             verbose=self.verbose,
             previous_pipeline_texts=self.previous_pipeline_texts,
             downstream_evaluator=getattr(self.reward_model, 'downstream_evaluator', None),
+            candidate_archive=self.candidate_archive,
+            strict_selection=self.strict_selection,
         )
 
     # ------------------------------------------------------------------
@@ -165,15 +177,25 @@ class MCTSSolver:
             raise AssertionError("BAT expands only childless nodes")
         if not self._restore_node_state(node):
             return []
+        parent_snapshot = None
+        if self.state_consistency and callable(getattr(self.sandbox, "snapshot", None)):
+            parent_snapshot = self.sandbox.snapshot()
         if node.node_type == MCTSNodeType.TRANSFORMATION:
             evaluate_downstream_feedback(node, self._action_ctx())
-        legal_actions = get_valid_action_space_for_node(node)
+        legal_actions = (get_valid_action_space_for_node(node, continue_after_schema_match=True)
+                         if self.search_mode == "validation" else get_valid_action_space_for_node(node))
         if not legal_actions:
             return []
         new_children: list[MCTSNode] = []
         for action_cls in legal_actions:
             action: BaseAction = action_cls()
             try:
+                if self.state_consistency:
+                    # END scoring and candidate checks restore root; siblings need their own parent state.
+                    if parent_snapshot is not None:
+                        self.sandbox.restore(parent_snapshot)
+                    elif not self._restore_node_state(node):
+                        return new_children
                 children = action.create_children_nodes(node, self._action_ctx())
             except BATSearchTimeLimit:
                 if new_children:
@@ -187,8 +209,14 @@ class MCTSSolver:
                 raise
             except Exception as e:
                 self._log(f"action {action_cls.__name__} failed: {e}")
+                if self.candidate_archive is not None:
+                    self.candidate_archive.event("action_error", action=action_cls.__name__, error=str(e))
                 continue
             for c in children:
+                if self.candidate_archive is not None:
+                    self.candidate_archive.event("proposal", action=action_cls.__name__,
+                                                 error=c.exec_error,
+                                                 ops=[s.op for s in c.latest_pipeline_steps()])
                 if c.is_terminal():
                     value, breakdown = self.reward_model.score(c)
                     c.reward_value = value
@@ -279,7 +307,7 @@ class MCTSSolver:
                     ) + ")" for step in end_node.final_pipeline_steps
                 )
                 self.previous_pipeline_texts.append(chain)
-            if reward == 1.0 and is_new_pipeline:
+            if reward == 1.0 and is_new_pipeline and not end_node.exec_error:
                 perfect_nodes.append(end_node)
                 if len(perfect_nodes) >= self.early_stop_n_paths:
                     self._log(
@@ -289,12 +317,17 @@ class MCTSSolver:
                     break
 
         end_nodes = self._find_end_nodes(root)
-        selected_nodes = list(perfect_nodes[: self.early_stop_n_paths])
+        selected_nodes = (list(perfect_nodes[: self.early_stop_n_paths])
+                          if self.search_mode == "native" else [])
         selected_keys = {_pipeline_key(node.final_pipeline_steps) for node in selected_nodes}
         if len(selected_nodes) < self.early_stop_n_paths:
             ranked = sorted(
-                [node for node in end_nodes if node.reward_value is not None],
-                key=lambda node: node.Q / node.N if node.N else node.reward_value,
+                [node for node in end_nodes if node.reward_value is not None and not node.exec_error
+                 and (self.search_mode == "native" or (
+                     node.downstream_fitness is not None and math.isfinite(node.downstream_fitness)
+                     and not node.downstream_error))],
+                key=lambda node: (node.downstream_fitness if self.search_mode == "validation"
+                                  else node.Q / node.N if node.N else node.reward_value),
                 reverse=True,
             )
             for node in ranked:

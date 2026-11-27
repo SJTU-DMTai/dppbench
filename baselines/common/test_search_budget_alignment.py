@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from baselines.common.budget import Budget, BudgetExceededError
@@ -83,12 +83,71 @@ class SearchBudgetTest(unittest.TestCase):
         env.episode.assert_not_called()
         trainer.agent.save.assert_called_once()
 
+    def test_haipipe_zero_phase_allowance_preserves_global_budget(self):
+        import tempfile
+        from baselines.HAIPipe.pretrain import CrossTaskPretrainer
+        trainer = CrossTaskPretrainer.__new__(CrossTaskPretrainer)
+        evaluator = self.evaluator(100)
+        evaluator.data_name = 'unit'
+        env = Mock(evaluator=evaluator)
+        trainer.environments = [env]
+        trainer.frames = 2000
+        trainer.trainer = SimpleNamespace(frames=0, training_statistics=lambda: {})
+        trainer.agent = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            result = trainer.train(folder+'/policy.pt', max_unique_evaluations=0)
+        env.episode.assert_not_called()
+        self.assertEqual(result['stop_reason'], 'phase_evaluation_allowance')
+        self.assertEqual(evaluator.budget.max_evaluations, 100)
+        self.assertEqual(evaluator.budget.evaluations_used, 0)
+
     def test_prefix_resource_error_is_not_wrapped(self):
         evaluator = self.evaluator(1)
         evaluator.budget.check_resources = Mock(side_effect=BudgetExceededError('RAM'))
         with self.assertRaises(BudgetExceededError):
             evaluator.run_preprocessing(Pipeline([]))
         evaluator._executor.run_preprocessing.assert_not_called()
+
+    def test_haipipe_positive_allowance_leaves_selection_budget(self):
+        import tempfile
+        from baselines.HAIPipe.pretrain import CrossTaskPretrainer
+        trainer = CrossTaskPretrainer.__new__(CrossTaskPretrainer)
+        evaluator = self.evaluator(100)
+        evaluator.data_name = 'unit'
+        pipeline = Pipeline([])
+        episode = {'pipeline': pipeline, 'transitions': [{'done': True}],
+                   'logical_state': [], 'logical_action': 0}
+        env = Mock(evaluator=evaluator)
+        env.episode.side_effect = lambda *args, **kwargs: {
+            **episode, 'transitions': [{'done': True}],
+        }
+        trainer.environments = [env, env]
+        trainer.frames = 2000
+        trainer.epsilon_parameters = (.2, .05, 500)
+        trainer.rng = Mock()
+        trainer.trainer = SimpleNamespace(frames=0, training_statistics=lambda: {})
+        trainer.agent = Mock()
+        trainer.agent.epsilon.return_value = .2
+
+        def add_episode(*args):
+            trainer.trainer.frames += 1
+
+        trainer.trainer.add_episode = add_episode
+        def score(*args):
+            evaluator.budget.consume_evaluation()
+            evaluator.evaluation_count += 1
+            return SimpleNamespace(success=True, fitness=.7, error=None)
+
+        evaluator.evaluate = Mock(side_effect=score)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch('baselines.HAIPipe.pretrain.finalize_pipeline',
+                       return_value=(pipeline, SimpleNamespace(valid=True, errors=[]))):
+                result = trainer.train(folder+'/policy.pt', max_unique_evaluations=2)
+        self.assertEqual(env.episode.call_count, 2)
+        self.assertEqual(result['stop_reason'], 'phase_evaluation_allowance')
+        self.assertEqual(result['frames'], 2)
+        self.assertEqual(evaluator.budget.max_evaluations, 100)
+        self.assertEqual(evaluator.budget.evaluations_used, 2)
 
 
 if __name__ == '__main__':

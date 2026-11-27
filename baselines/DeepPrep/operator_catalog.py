@@ -43,7 +43,8 @@ def _param_space_text(spec: OpSpec) -> str:
     return "{" + ", ".join(parts) + "}"
 
 
-def format_op_descriptions(task_type: str, mandatory_ops: list[str] | None = None) -> str:
+def format_op_descriptions(task_type: str, mandatory_ops: list[str] | None = None, *,
+                           rich_guidance: bool = False, target_col=None) -> str:
     """Render common operator metadata for prompt injection.
 
     The prompt intentionally exposes required params, allowed values, category,
@@ -88,10 +89,76 @@ def format_op_descriptions(task_type: str, mandatory_ops: list[str] | None = Non
             accepted = get_operator_param_names(spec.op_name)
             if accepted is not None:
                 lines.append(f"  accepted_keywords={sorted(accepted)}; defaults={spec.default_params}")
-            if desc:
+            contract = _conditional_contract(spec.op_name, target_col) if rich_guidance else ""
+            if contract:
+                # Replace the truncated prose, rather than repeating the same contract twice.
+                lines.append("  conditional_contract: " + contract)
+            elif desc:
                 lines.append(f"  description: {desc}")
         lines.append("")
     return "\n".join(lines).strip()
+
+
+def _conditional_contract(name, target_col):
+    label = repr(target_col) if target_col else "'LABEL_COLUMN'"
+    contracts = {
+        "SelectFeature": (
+            "variance uses threshold (0 removes constant numeric features); "
+            "univariate/model/rfe require the actual supervised target_col, not exclude_cols. "
+            "univariate uses k and score_func=f_classif/f_regression/chi2 (chi2 needs nonnegative input); "
+            "model uses k and estimator=tree/forest/linear; rfe uses n_features_to_select and estimator. "
+            "Choose a positive count smaller than eligible numeric feature count to remove columns. "
+            "k or n_features_to_select >= eligible count is legal keep-all, NOT a new input. "
+            "Preserve IDs, join keys and the target. Examples (replace column names with observed columns): "
+            f"SelectFeature(method='variance', threshold=0.0, target_col={label}); "
+            f"SelectFeature(method='univariate', target_col={label}, k=5, score_func='f_regression')."
+        ),
+        "HandleMV": (
+            "cols=None selects eligible feature columns; cols=[] changes nothing. "
+            "Never impute the supervised target; choose observed columns with missing values. "
+            "Example: HandleMV(cols=None)."
+        ),
+        "LabelEncode": (
+            "cols=None selects categorical features; cols=[] is a no-op. "
+            "Do not encode join keys before joining; use actual materialized column names. "
+            "Example: LabelEncode(cols=None)."
+        ),
+        "JoinTable": (
+            "method='key'/'agg' require aux_df='$TABLE_df' and key_col with matching key types. "
+            "'key' requires unique auxiliary keys; repeated keys require 'agg'. "
+            "method='rec' uses user_df/item_df plus user_col/item_col, not aux_df/key_col. "
+            "Join raw keys first, then encode newly joined categorical features."
+        ),
+        "CreateSequence": (
+            "Use actual user_col, item_col, time_col and the configured seq_col/max_len. "
+            "Histories are prior training observations, never future/validation/test events; "
+            "empty histories can be legitimate. Match seq_col to the model attention configuration."
+        ),
+        "TransformPower": (
+            "log/sqrt use offset and optional output_cols; quantile uses output_distribution=uniform/normal. "
+            "Choose observed numeric features, not the target; inspect min/quantiles first. "
+            "Example (replace column): TransformPower(cols=['amount'], method='log', offset=1.0)."
+        ),
+        "ScaleFeature": (
+            "Choose numeric features only; feature_range applies to minmax. Scaling alone often does not "
+            "help tree models; validate rather than assuming improvement. "
+            "Example (replace column): ScaleFeature(cols=['amount'], method='robust')."
+        ),
+        "DiscretizeFeature": (
+            "manual requires boundaries keyed by actual column; uniform/quantile/kmeans use n_bins. "
+            "Example (replace column): DiscretizeFeature(cols=['amount'], strategy='quantile', n_bins=5)."
+        ),
+        "ClipOutlier": (
+            "Use actual numeric features and 0 <= lower_quantile < upper_quantile <= 1; never clip the target. "
+            "Example (replace column): ClipOutlier(cols=['amount'], lower_quantile=0.01, upper_quantile=0.99)."
+        ),
+        "CreateFeature": (
+            "source_cols must exist; output_col must be a new feature name. "
+            "Never derive features from the supervised target. "
+            "Example (replace columns): CreateFeature(source_cols=['a', 'b'], output_col='ab_mean', method='mean')."
+        ),
+    }
+    return contracts.get(name, "")
 
 
 __all__ = [

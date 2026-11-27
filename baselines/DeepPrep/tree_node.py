@@ -18,7 +18,7 @@ def canonical_step(step: PipelineStep) -> str:
     """Stable operator-instance text used in DeepPrep parent paths."""
     params = step.params or {}
     if not params:
-        return step.op
+        return f"{step.op}()"
     rendered = ", ".join(
         f"{key}={json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)}"
         for key, value in sorted(params.items())
@@ -41,6 +41,7 @@ class SearchNode:
     is_terminal: bool = False
     error: Optional[str] = None
     children_ids: list[str] = field(default_factory=list)
+    repaired_from: Optional[str] = None
 
 
 class SearchTree:
@@ -52,6 +53,15 @@ class SearchTree:
         self.cursor_id: Optional[str] = None
 
     # ------------------------------------------------------------------
+    def add_repaired_candidate(self, original, steps, snapshot, obs_text):
+        """Materialize completion without losing the original proposal."""
+        node = SearchNode(self._new_id(), original.node_id, len(steps),
+                          list(steps), snapshot, obs_text, repaired_from=original.node_id)
+        self.nodes[node.node_id] = node
+        original.children_ids.append(node.node_id)
+        self.cursor_id = node.node_id
+        return node
+
     @staticmethod
     def _new_id() -> str:
         return uuid.uuid4().hex[:8]
@@ -153,6 +163,7 @@ class SearchTree:
                     "is_terminal": n.is_terminal,
                     "error": n.error,
                     "children_ids": list(n.children_ids),
+                    "repaired_from": n.repaired_from,
                 }
                 for n in self.nodes.values()
             ],

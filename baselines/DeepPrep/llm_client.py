@@ -14,6 +14,9 @@ so that both inference and the optional RL trainer can share it.
 from __future__ import annotations
 
 import os
+import json
+import time
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -37,6 +40,7 @@ class LLMConfig:
     device_map: str = "auto"
     enable_thinking: Optional[bool] = None
     repetition_penalty: float = 1.0
+    action_stopping: bool = False
 
 
 class LLMClient:
@@ -60,6 +64,8 @@ class LLMClient:
         device_map: str = "auto",
         enable_thinking: Optional[bool] = None,
         repetition_penalty: float = 1.0,
+        action_stopping: bool = False,
+        diagnostics_dir=None,
     ) -> None:
         if backend not in ("api", "local"):
             raise ValueError(f"Unknown LLM backend {backend!r}")
@@ -90,6 +96,7 @@ class LLMClient:
             device_map=device_map,
             enable_thinking=enable_thinking,
             repetition_penalty=repetition_penalty,
+            action_stopping=action_stopping,
         )
         # Lazy-initialised handles
         self._api_client = None     # openai.OpenAI
@@ -97,6 +104,25 @@ class LLMClient:
         self._local_tokenizer = None
         self.total_tokens_used = 0
         self.last_response: Optional[str] = None
+        self.diagnostics_path = Path(diagnostics_dir) / "llm_generations.jsonl" if diagnostics_dir else None
+        self.generation_records = []
+        self._generation = None
+
+    def _diagnostic(self, event, **values):
+        if self.diagnostics_path is None:
+            return
+        record = dict(event=event, call=len(self.generation_records) + 1)
+        record.update(values)
+        self.diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.diagnostics_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, default=str) + "\n")
+            handle.flush()
+
+    def record_parse_outcome(self, action):
+        if self.diagnostics_path is not None and self.generation_records:
+            self.generation_records[-1]["parser_outcome"] = action.kind
+            self._diagnostic("parser_outcome", call=len(self.generation_records),
+                             parser_outcome=action.kind)
 
     # ------------------------------------------------------------------
     @property
@@ -119,10 +145,24 @@ class LLMClient:
             budget.consume_llm_call()
         if system is not None:
             messages = [{"role": "system", "content": system}, *messages]
-        if self.cfg.backend == "api":
-            answer = self._chat_api(messages, temperature=temperature, max_tokens=max_tokens)
-        else:
-            answer = self._chat_local(messages, temperature=temperature, max_tokens=max_tokens)
+        started = time.perf_counter()
+        self._generation = dict(backend=self.cfg.backend, load_seconds=0.,
+                                generation_seconds=0., prompt_tokens=None, completion_tokens=None,
+                                finish_reason=None, max_token_hit=False)
+        self._diagnostic("generation_start", max_tokens=self.cfg.max_tokens if max_tokens is None else max_tokens)
+        try:
+            if self.cfg.backend == "api":
+                answer = self._chat_api(messages, temperature=temperature, max_tokens=max_tokens)
+            else:
+                answer = self._chat_local(messages, temperature=temperature, max_tokens=max_tokens)
+        except Exception as exc:
+            self._generation.update(error=f"{type(exc).__name__}: {exc}", finish_reason="error")
+            raise
+        finally:
+            self._generation["total_seconds"] = time.perf_counter() - started
+            self._diagnostic("generation_end", **self._generation)
+            if self.diagnostics_path is not None:
+                self.generation_records.append(dict(self._generation))
         if budget is not None:
             budget.check_resources()
         return answer
@@ -147,20 +187,36 @@ class LLMClient:
         self._api_client = OpenAI(**kwargs)
 
     def _chat_api(self, messages: list[dict], temperature: Optional[float], max_tokens: Optional[int] = None) -> str:
-        self._ensure_api_client()
+        started = time.perf_counter()
+        try:
+            self._ensure_api_client()
+        finally:
+            if self._generation is not None:
+                self._generation["load_seconds"] = time.perf_counter() - started
         temp = self.cfg.temperature if temperature is None else float(temperature)
-        completion = self._api_client.chat.completions.create(
-            model=self.cfg.model,
-            messages=messages,
-            temperature=temp,
-            max_tokens=self.cfg.max_tokens if max_tokens is None else max_tokens,
-            timeout=self.cfg.timeout,
-        )
+        started = time.perf_counter()
+        try:
+            completion = self._api_client.chat.completions.create(
+                model=self.cfg.model,
+                messages=messages,
+                temperature=temp,
+                max_tokens=self.cfg.max_tokens if max_tokens is None else max_tokens,
+                timeout=self.cfg.timeout,
+            )
+        finally:
+            if self._generation is not None:
+                self._generation["generation_seconds"] = time.perf_counter() - started
         usage = getattr(completion, "usage", None)
         from baselines.common.search_cost import record_work
         values = {name: getattr(usage, name, None) for name in
                   ("prompt_tokens", "completion_tokens", "total_tokens")}
         counts = {name: int(value) for name, value in values.items() if value is not None}
+        if self._generation is not None:
+            reason = getattr(completion.choices[0], "finish_reason", None)
+            self._generation.update(generation_seconds=time.perf_counter() - started,
+                                    prompt_tokens=values["prompt_tokens"],
+                                    completion_tokens=values["completion_tokens"],
+                                    finish_reason=reason, max_token_hit=reason == "length")
         if values["total_tokens"] is not None:
             self.total_tokens_used += int(values["total_tokens"])
         record_work("llm_tokens", calls=1, missing_usage_calls=int(len(counts) != 3), **counts)
@@ -215,7 +271,13 @@ class LLMClient:
         self._local_model = mdl
 
     def _chat_local(self, messages: list[dict], temperature: Optional[float], max_tokens: Optional[int] = None) -> str:
-        self._ensure_local_model()
+        started = time.perf_counter()
+        try:
+            self._ensure_local_model()
+        finally:
+            if self._generation is not None:
+                self._generation["load_seconds"] = time.perf_counter() - started
+        self._diagnostic("model_ready", load_seconds=time.perf_counter() - started)
         tok = self._local_tokenizer
         mdl = self._local_model
         template_options = {}
@@ -229,27 +291,58 @@ class LLMClient:
         )
         import torch  # noqa: WPS433  -- local-only import
         inputs = tok(prompt, return_tensors="pt").to(mdl.device)
+        prompt_tokens = int(inputs["attention_mask"].sum().item())
+        if self._generation is not None:
+            self._generation["prompt_tokens"] = prompt_tokens
+        self._diagnostic("prompt_ready", prompt_tokens=prompt_tokens)
         temp = self.cfg.temperature if temperature is None else float(temperature)
         eos_ids = [tok.eos_token_id] if tok.eos_token_id is not None else []
-        for marker in ("</expand>", "</answer>"):
+        for marker in (() if self.cfg.action_stopping else ("</expand>", "</answer>")):
             marker_ids = tok.encode(marker, add_special_tokens=False)
             if len(marker_ids) == 1 and marker_ids[0] not in eos_ids:
                 eos_ids.append(marker_ids[0])
-        with torch.no_grad():
-            out = mdl.generate(
-                **inputs,
-                max_new_tokens=self.cfg.max_tokens if max_tokens is None else max_tokens,
-                do_sample=temp > 0,
-                temperature=max(temp, 0.01),
-                top_p=self.cfg.top_p,
-                repetition_penalty=self.cfg.repetition_penalty,
-                pad_token_id=tok.eos_token_id,
-                eos_token_id=eos_ids or None,
-            )
+        generation_kwargs = {}
+        boundary = None
+        if self.cfg.action_stopping:
+            from transformers import StoppingCriteria, StoppingCriteriaList
+            from .action_protocol import ActionBoundary
+            boundary = ActionBoundary(tok, inputs["input_ids"].shape[1])
+            class CompleteActionCriteria(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs):
+                    return torch.tensor([boundary.check(row) for row in input_ids],
+                                        dtype=torch.bool, device=input_ids.device)
+            generation_kwargs["stopping_criteria"] = StoppingCriteriaList([CompleteActionCriteria()])
+        started = time.perf_counter()
+        try:
+            with torch.no_grad():
+                out = mdl.generate(
+                    **inputs,
+                    max_new_tokens=self.cfg.max_tokens if max_tokens is None else max_tokens,
+                    do_sample=temp > 0,
+                    temperature=max(temp, 0.01),
+                    top_p=self.cfg.top_p,
+                    repetition_penalty=self.cfg.repetition_penalty,
+                    pad_token_id=tok.eos_token_id,
+                    eos_token_id=eos_ids or None,
+                    **generation_kwargs,
+                )
+        finally:
+            if self._generation is not None:
+                self._generation["generation_seconds"] = time.perf_counter() - started
+        generation_seconds = time.perf_counter() - started
         gen_ids = out[0][inputs["input_ids"].shape[1]:]
         from baselines.common.search_cost import record_work
-        prompt_tokens = int(inputs["attention_mask"].sum().item())
         completion_tokens = int(gen_ids.numel())
+        limit = self.cfg.max_tokens if max_tokens is None else max_tokens
+        if self._generation is not None:
+            action_stop = boundary.reason if boundary is not None else None
+            eos_stop = bool(completion_tokens and int(gen_ids[-1].item()) in eos_ids)
+            self._generation.update(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                                    generation_seconds=generation_seconds,
+                                    finish_reason=("action_" + action_stop if action_stop else
+                                                   "eos" if eos_stop else
+                                                   "max_tokens" if completion_tokens >= limit else "other"),
+                                    max_token_hit=completion_tokens >= limit)
         self.total_tokens_used += prompt_tokens + completion_tokens
         record_work("llm_tokens", calls=1, missing_usage_calls=0,
                     prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
@@ -283,6 +376,8 @@ class LLMClient:
             "weight_quantization": getattr(self, "_weight_quantization", None),
             "device_map": self.cfg.device_map,
             "total_tokens_used": self.total_tokens_used,
+            "action_stopping": self.cfg.action_stopping,
+            "generation_diagnostics": str(self.diagnostics_path) if self.diagnostics_path else None,
         }
         tok = self._local_tokenizer
         if tok is not None:

@@ -44,6 +44,7 @@ class HAIPipe:
         training_mode: Optional[str] = None, pretrained_dir: Optional[str] = None,
         pretrained_checkpoint: Optional[str] = None, finetune_frames: Optional[int] = None,
         finetune_epochs: Optional[int] = None,
+        reserve_selection_evaluations: Optional[int] = None,
         **_legacy,
     ) -> None:
         cfg = load_baseline_config(config_path or default_config_path(__file__), CONFIG_KEYS)
@@ -66,6 +67,10 @@ class HAIPipe:
         self.hi_source = str(value("hi_source", hi_source))
         self.al_k = int(value("al_k", al_k))
         self.al_iterations = int(value("al_iterations", al_iterations))
+        self.reserve_selection_evaluations = (self.al_k + 1 if reserve_selection_evaluations is None
+                                              else int(reserve_selection_evaluations))
+        if self.reserve_selection_evaluations < 0:
+            raise ValueError("Selection evaluation reserve must be nonnegative")
         self.learning_rate = float(cfg.get("learning_rate", 1e-5))
         self.buffer_capacity = int(cfg.get("buffer_capacity", 2000))
         self.gamma = float(cfg.get("gamma", 1.0))
@@ -88,6 +93,7 @@ class HAIPipe:
             device=self.device, model_name=self.model_name,
         )
         evaluator.set_evaluate_std_test(False)
+        evaluator.diagnostics_path = os.path.join(self.output_dir, "search_events.jsonl")
         isolate_training_data(evaluator)
         if self.fast_train:
             evaluator.set_fast_mode(True)
@@ -133,8 +139,16 @@ class HAIPipe:
                       "target_seen_in_pretraining": self.data_name in source_provenance.get("training_tasks", [])}
         agent_training = {"frames": 0, "episodes": 0}
         training_started = time.monotonic()
+        phase_allowance = None
+        budget = getattr(evaluator, "budget", None)
+        if self.training_mode == "finetune":
+            from baselines.common.search_diagnostics import phase_evaluation_allowance
+            phase_allowance = phase_evaluation_allowance(budget, self.reserve_selection_evaluations)
+        if hasattr(trainer, "trainer"):
+            trainer.trainer.diagnostics_path = os.path.join(self.output_dir, "policy_updates.jsonl")
         if self.training_mode != "pretrained":
-            agent_training = trainer.train(aipipe_path, training_mode=self.training_mode)
+            agent_training = trainer.train(aipipe_path, training_mode=self.training_mode,
+                                          max_unique_evaluations=phase_allowance)
         training_seconds = time.monotonic() - training_started if self.training_mode != "pretrained" else 0.0
         freeze_agent(agent)
         agent.save(aipipe_path, provenance=provenance)
@@ -221,6 +235,8 @@ class HAIPipe:
             "training_seconds": training_seconds,
             "scorer_adaptation_seconds": scorer_adaptation_seconds,
             "agent_training": agent_training,
+            "reserve_selection_evaluations": self.reserve_selection_evaluations,
+            "search_diagnostics": getattr(evaluator, "diagnostic_counts", {}),
             "checkpoints": {"aipipe": aipipe_path, "alternative_evaluator": al_path},
         }
         with open(log_path, "w", encoding="utf-8") as handle:

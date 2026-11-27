@@ -21,6 +21,15 @@ def context(kind='tabular'):
 
 
 class FailureRecoveryTest(unittest.TestCase):
+    def test_empty_rec_fallback_preserves_primary_and_explicit_failure(self):
+        ctx = context('rec')
+        ctx.primary_table = 'interaction'
+        agent = TreeAgent(Mock(), Mock(), ctx, shared_repair=True)
+        agent.tree.add_root(b'root', 'interaction')
+        pipeline = agent._pipeline_for_node(agent.tree.nodes[agent.tree.root_id])
+        self.assertEqual(pipeline.sources, [{'id': 's0', 'table': 'interaction'}])
+        self.assertEqual(pipeline.steps, [])
+
     def test_parser_ignores_reasoning_and_rejects_multiple_actions(self):
         self.assertEqual(parse_response('<think>HandleMV() </execute></think>').kind, 'noop')
         action = parse_response('<think>HandleMV() </execute></think>\nLabelEncode() </execute>')

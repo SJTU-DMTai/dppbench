@@ -217,6 +217,9 @@ class PipelineEnv:
                 if processed is None:
                     raise ValueError("operator produced no dataframe")
             except Exception as exc:
+                from baselines.common.budget import BudgetExceededError
+                if isinstance(exc, BudgetExceededError):
+                    raise
                 self.search_statistics["prefix_failures"] += 1
                 return state, self.illegal_penalty, False, {
                     **info, "error": f"{type(exc).__name__}: {exc}", "retry": True,

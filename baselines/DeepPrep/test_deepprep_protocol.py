@@ -10,7 +10,7 @@ from baselines.DeepPrep.llm_client import LLMClient
 from baselines.DeepPrep.operator_catalog import mandatory_ops_for_context
 from baselines.DeepPrep.sandbox import ExecutionResult, ObsState
 from baselines.DeepPrep.target_schema import TargetSchema
-from baselines.DeepPrep.tree_agent import TreeAgent, chain_to_steps, parse_response
+from baselines.DeepPrep.tree_agent import TreeAgent, chain_to_steps, parse_response, protocol_diagnostic
 from baselines.DeepPrep.tree_node import SearchTree, canonical_path
 
 
@@ -31,6 +31,37 @@ def _ctx() -> DataContext:
 
 
 class DeepPrepProtocolTest(unittest.TestCase):
+    def test_canonical_no_argument_calls_roundtrip_native_and_legacy_formats(self):
+        steps = [PipelineStep("HandleMV", params={"method": "median", "action": "impute"}),
+                 PipelineStep("LabelEncode")]
+        path = canonical_path(steps)
+        self.assertTrue(path.endswith("LabelEncode()"))
+        for chain in (path, path.replace("LabelEncode()", "LabelEncode")):
+            parsed = parse_response("Full operator chain:\n" + chain + "\n</execute>")
+            self.assertEqual(parsed.kind, "expand")
+            rebuilt = chain_to_steps(parsed.chain_str, _ctx(), random.Random(1), strict_instances=True)
+            self.assertEqual([s.op for s in rebuilt], ["HandleMV", "LabelEncode"])
+            self.assertEqual(canonical_path(rebuilt), path)
+
+    def test_missing_opening_answer_is_rejected_with_complete_syntax(self):
+        response = "HandleMV(method='median') --> LabelEncode(cols=None) </answer>"
+        self.assertEqual(parse_response(response).kind, "noop")
+        self.assertIn("missing_opening_answer", protocol_diagnostic(response))
+        self.assertIn("<answer>", protocol_diagnostic(response))
+        self.assertEqual(parse_response("<answer>HandleMV(method='median') --> LabelEncode()</answer>").kind,
+                         "answer")
+        quoted = ('The prompt says "return <answer>EXACT PATH</answer>".\n'
+                  "HandleMV(method='median') --> LabelEncode(cols=None) </answer>")
+        self.assertEqual(parse_response(quoted).kind, "noop")
+        self.assertIn("missing_opening_answer", protocol_diagnostic(quoted))
+
+    def test_native_bare_names_do_not_accept_numbering_quotes_or_multiple_actions(self):
+        for response in ("1. LabelEncode </execute>", '"LabelEncode </execute>"',
+                         "<think>LabelEncode </execute></think>",
+                         "LabelEncode </execute>\nHandleMV </execute>"):
+            with self.subTest(response=response):
+                self.assertEqual(parse_response(response).kind, "noop")
+
     def test_deepprep_generation_settings_do_not_change_shared_defaults(self):
         from baselines.DeepPrep.deepprep import DeepPrep
         from types import SimpleNamespace

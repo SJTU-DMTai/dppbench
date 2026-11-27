@@ -34,7 +34,8 @@ class FailureDiagnosticsTest(unittest.TestCase):
                           and any(isinstance(n, ast.Name) and n.id == 'yaml_path' for n in ast.walk(node)))
         pipeline = Pipeline([PipelineStep('HandleMV')])
         with tempfile.TemporaryDirectory() as folder:
-            namespace = dict(self=SimpleNamespace(data_name='unit', hi_source='test', training_mode='finetune'),
+            namespace = dict(self=SimpleNamespace(data_name='unit', hi_source='test', training_mode='finetune',
+                                                 reserve_selection_evaluations=21),
                              time=SimpleNamespace(time=lambda: 1.0), started=0.0, provenance={},
                              training_seconds=0.0, scorer_adaptation_seconds=0.0, agent_training={},
                              aipipe_path='policy.pt', al_path='scorer.pt',
@@ -71,6 +72,23 @@ class FailureDiagnosticsTest(unittest.TestCase):
         self.assertEqual(record['check_errors'], ['missing JoinTable'])
         self.assertEqual(Pipeline.from_yaml(record['pipeline_yaml']).hash(), pipeline.hash())
         json.dumps(record)
+
+    def test_flowpipe_zero_candidates_preserves_memory_failure_diagnostics(self):
+        import os
+        body = run_body('baselines/FlowPipe/flowpipe.py')
+        start = next(i for i, node in enumerate(body) if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == 'diagnostics' for t in node.targets))
+        with tempfile.TemporaryDirectory() as folder:
+            namespace = dict(candidates=[], ctx=None, os=os, json=json,
+                self=SimpleNamespace(output_dir=folder),
+                trainer=SimpleNamespace(optimizer_updates=0, history=[]),
+                budget_error='memory budget exceeded: 167605.8MB/163840.0MB')
+            with self.assertRaisesRegex(RuntimeError, 'memory budget exceeded'):
+                execute(body[start:start + 4], namespace)
+            record = json.loads((pathlib.Path(folder) / 'flowpipe_log.json').read_text())
+            self.assertEqual(record['candidates'], [])
+            self.assertEqual(record['optimizer_updates'], 0)
+            self.assertEqual(failure_kind(record['budget_error']), 'memory_budget')
 
     def test_failure_classes_do_not_mask_failed_tasks(self):
         self.assertEqual(failure_kind('RuntimeError: graph tasks are unsupported.'), 'unsupported_task')

@@ -15,6 +15,11 @@ HandleMV(method='median', action='impute') --> LabelEncode(cols=None) </execute>
 Do not emit <plan>, Markdown, catalog entries, or invented execution results.
 The environment executes your chain and reports the materialized path.
 To finish, return <answer>EXACT EXISTING MATERIALIZED PATH</answer>.
+Both answer tags are required; never end a bare chain with </answer>.
+After at least one successful validation score, this action ends autonomous
+search and selects the best evaluated candidate. You may instead continue
+within the fixed budget to test a specific feature/parameter hypothesis.
+Do not use Done() or End() as an operator. There is no minimum pipeline length.
 The <expand>CHAIN</expand> format is also accepted. Never return reasoning alone.
 Copy an existing path exactly before appending operators; do not invent a parent.
 Every mandatory operator must appear, even if you consider it unnecessary.
@@ -32,6 +37,7 @@ For key/agg joins use aux_df='$TABLE_df' and key_col='COLUMN'; do not use item_d
 Two input nodes for JoinTable means two tables, not two preceding transformations.
 To extend an existing path, repeat that full path before --> JoinTable(...).
 Write the chain on one line; do not number operators or put explanations inside parentheses.
+Write no-argument operators with parentheses, e.g. LabelEncode().
 CreateSequence(user_col='user_id', item_col='item_id', time_col='timestamp', seq_col='item_id_seq', max_len=50)
 CreateSequence uses seq_col and max_len, not sequence_col, max_sequence_length,
 or target_col. LabelEncode(cols=None) automatically selects categorical columns;
@@ -67,6 +73,9 @@ will reject an answer that omits any of them.
 
 # Target schema Sigma*
 {target_schema_text}
+Required columns are a minimum, not an exact output schema. Extra useful
+features and different column orders are allowed. Do not remove features
+just to match the required-column list.
 
 # Root materialized state
 {obs_text}
@@ -116,6 +125,7 @@ def render_protocol_error(error: str, turn_left: int) -> str:
         "or one <expand> or <answer> action. Reasoning alone is not an action.\n"
         "Keep the plan under 80 words; do not repeat previous reasoning.\n"
         "Syntax example: HandleMV(method='median', action='impute') </execute>\n"
+        "Answer syntax: <answer>EXACT EXISTING MATERIALIZED PATH</answer>; include both tags.\n"
         f"turns_left: {max(0, turn_left)}\n"
         "</execute>"
     )

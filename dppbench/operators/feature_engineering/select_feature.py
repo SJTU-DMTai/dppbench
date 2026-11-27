@@ -1,6 +1,41 @@
 import numpy as np
 import pandas as pd
+from contextlib import contextmanager
+from contextvars import ContextVar
 from ..base_op import TabularOp
+
+
+_STRICT_SELECTION = ContextVar("dppbench_strict_feature_selection", default=False)
+
+
+@contextmanager
+def strict_selection_scope(enabled=True):
+    token = _STRICT_SELECTION.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _STRICT_SELECTION.reset(token)
+
+
+def selection_parameter_errors(params):
+    method = params.get("method", "variance")
+    errors = []
+    if method != "variance" and not params.get("target_col"):
+        errors.append("SelectFeature supervised methods require target_col; exclude_cols is not the label")
+    if method == "univariate" and params.get("score_func", "f_classif") not in (
+            "f_classif", "f_regression", "chi2"):
+        errors.append("SelectFeature score_func must be f_classif/f_regression/chi2")
+    if method in ("rfe", "model") and params.get("estimator", "tree") not in (
+            "tree", "forest", "linear"):
+        errors.append("SelectFeature estimator must be tree/forest/linear")
+    count_name = "n_features_to_select" if method == "rfe" else "k"
+    if method != "variance":
+        try:
+            if int(params.get(count_name, 20 if method == "rfe" else 100)) <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            errors.append(f"SelectFeature {count_name} must be a positive integer")
+    return errors
 
 
 class SelectFeature(TabularOp):
@@ -27,6 +62,14 @@ class SelectFeature(TabularOp):
         self.exclude_cols = exclude_cols or []
         self.keep_cols_ = None
         self.fitted_ = False
+        self.strict_ = _STRICT_SELECTION.get()
+        if self.strict_:
+            errors = selection_parameter_errors({
+                "target_col": target_col, "method": method, "score_func": score_func,
+                "estimator": estimator, "k": k, "n_features_to_select": n_features_to_select,
+            })
+            if errors:
+                raise ValueError("; ".join(errors))
 
     def get_op_description(self):
         description = """Operator name: SelectFeature
@@ -104,12 +147,21 @@ dag:
         return LinearRegression()
 
     def _fit_supervised(self, df, cols):
-        if self.target_col not in df.columns or not cols:
+        if self.target_col not in df.columns:
+            if self.strict_:
+                raise ValueError(f"SelectFeature target_col {self.target_col!r} is absent from its input")
+            return df.columns.tolist()
+        if not cols:
+            if self.strict_:
+                raise ValueError("SelectFeature supervised selection has no eligible numeric features")
+            return df.columns.tolist()
+        n_keep = min(max(1, self.n_features_to_select if self.method == "rfe" else self.k), len(cols))
+        if self.strict_ and n_keep == len(cols):
+            # Keeping every eligible feature needs no auxiliary estimator fit.
             return df.columns.tolist()
         x = df[cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
         y = df[self.target_col]
         is_classif = y.nunique(dropna=True) <= 20
-        n_keep = min(max(1, self.n_features_to_select if self.method == "rfe" else self.k), len(cols))
         try:
             if self.method == "univariate":
                 from sklearn.feature_selection import SelectKBest, f_classif, f_regression, chi2
@@ -135,6 +187,8 @@ dag:
                 order = np.argsort(importance)[::-1][:n_keep]
                 selected = [cols[i] for i in order]
         except Exception as exc:
+            if self.strict_:
+                raise ValueError(f"SelectFeature {self.method} fit failed: {exc}") from exc
             print(f"  [SelectFeature] {self.method} failed, keeping all: {exc}")
             selected = cols
         protected = [c for c in df.columns if c not in cols]
@@ -148,6 +202,14 @@ dag:
                 self.keep_cols_ = self._fit_variance(df, candidates)
             else:
                 self.keep_cols_ = self._fit_supervised(df, candidates)
+            if self.strict_:
+                from baselines.common.search_cost import record_work
+                dropped = len(set(df.columns) - set(self.keep_cols_))
+                record_work("feature_selection", fit_calls=1,
+                            unchanged_feature_sets=int(dropped == 0), dropped_columns=dropped)
+                if not dropped:
+                    print(f"  [SelectFeature] no columns removed: method={self.method}, "
+                          f"eligible_features={len(candidates)}; this is not new feature coverage")
             self.fitted_ = True
         keep = [c for c in self.keep_cols_ if c in df.columns]
         return df[keep]

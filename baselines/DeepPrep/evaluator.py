@@ -45,6 +45,7 @@ class DeepPrepEvaluator(SearchPipelineEvaluator):
             device=device,
             model_name=model_name,
         )
+        self._executor.record_input_fingerprints = True
 
     # ------------------------------------------------------------------
     def evaluate_for_agent(

@@ -46,6 +46,226 @@ class FailureRegressionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'do not match'):
             build_std_test.build_graph('elliptic_bitcoin', data, '', True)
 
+    def test_yelp_prepared_snapshot_isolated_and_invalidated(self):
+        self.check_yelp_snapshot(False)
+
+    def test_real_policy_isolation_preserves_small_n_and_avoids_double_load(self):
+        self.check_yelp_snapshot(True)
+
+    def check_yelp_snapshot(self, isolated):
+        import numpy as np
+        from dppbench.dataset import RecData
+        from baselines.common.executor import TrainingExecutor
+        from baselines.common.search_evaluator import SearchPipelineEvaluator
+        with tempfile.TemporaryDirectory() as temp:
+            directory = pathlib.Path(temp)
+            (directory / 'data').mkdir()
+            (directory / 'std_test').mkdir()
+            frame = pd.DataFrame({'user_id': [1, 2] * 10, 'item_id': [1, 2] * 10,
+                                  'timestamp': range(20), 'rating': [0, 1] * 10})
+            frozen = directory / 'std_test/interaction_frozen.parquet'
+            frame.to_parquet(frozen, index=False)
+            frame.iloc[:2].assign(timestamp=[100, 101]).to_parquet(directory / 'std_test/std_test.parquet', index=False)
+            loads = []
+
+            def make_data():
+                data = RecData('unit')
+                data.data_dir = str(directory / 'data')
+                data.model_cfg = {'feature': {'target_col': 'rating', 'time_col': 'timestamp'},
+                                  'train': {'val_ratio': 0.25, 'seed': 42}}
+                data._rec_training_only = True
+                data._search_include_std_test = False
+
+                def load():
+                    loads.append(1)
+                    data.interaction_df = pd.read_parquet(frozen)
+                    data._rec_frozen_train_only = True
+                    data._validation_prepared = False
+                    data.user_df = pd.DataFrame({'user_id': [1, 2], 'values': [[1], [2]]})
+                    data.item_df = pd.DataFrame({'item_id': [1, 2]})
+                data.load_data = load
+                return data
+
+            evaluator = SearchPipelineEvaluator.__new__(SearchPipelineEvaluator)
+            evaluator.data_name, evaluator.small_n, evaluator.seed = 'yelp', 6, 42
+            evaluator._search_snapshot = evaluator._search_snapshot_key = None
+            evaluator._orig_make_data_instance = make_data
+            evaluator._executor = TrainingExecutor.__new__(TrainingExecutor)
+            evaluator._executor._task_type = 'rec'
+            evaluator._executor.clear_data_cache = lambda: None
+            if isolated:
+                from baselines.common.training_utils import isolate_training_data
+                isolate_training_data(evaluator)
+            first = evaluator._patched_make_data_instance()
+            first.load_data()
+            self.addCleanup(evaluator._discard_search_snapshot)
+            snapshot_file = evaluator._search_snapshot
+            self.assertFalse(isinstance(snapshot_file, bytes))
+            self.assertGreater(evaluator.search_snapshot_bytes, 0)
+            self.assertTrue(first._validation_prepared)
+            self.assertLessEqual(len(first.interaction_df), 6)
+            self.assertGreater(len(first._rec_history_reference), len(first.interaction_df))
+            expected = first.interaction_df.copy()
+            history = first._rec_history_reference.copy()
+            membership = first._rec_partition_state['membership'].copy()
+            first.interaction_df.iloc[0, 0] = 99
+            first.user_df.iloc[0]['values'].append(99)
+            first._rec_history_reference.iloc[0, 0] = 99
+            second = evaluator._patched_make_data_instance()
+            second.load_data()
+            self.assertEqual(len(loads), 1)
+            pd.testing.assert_frame_equal(second.interaction_df, expected)
+            pd.testing.assert_frame_equal(second._rec_history_reference, history)
+            np.testing.assert_array_equal(second._rec_partition_state['membership'], membership)
+            self.assertEqual(second.user_df.iloc[0]['values'], [1])
+            evaluator._executor._restrict_rec_training(second)
+            second.interaction_df.loc[0, '__split__'] = 'std_test'
+            with self.assertRaisesRegex(ValueError, 'only fixed train/val'):
+                evaluator._executor._restrict_rec_training(second)
+            frame.assign(timestamp=frame.timestamp + 20).to_parquet(frozen, index=False)
+            third = evaluator._patched_make_data_instance()
+            third.load_data()
+            self.assertTrue(snapshot_file.closed)
+            self.assertEqual(len(loads), 2)
+            self.assertGreaterEqual(third.interaction_df.timestamp.min(), 20)
+            evaluator.small_n = 4
+            fourth = evaluator._patched_make_data_instance()
+            fourth.load_data()
+            self.assertEqual(len(loads), 3)
+            self.assertLessEqual(len(fourth.interaction_df), 4)
+            uncached = make_data()
+            uncached._search_small_n = 4
+            uncached._search_seed = 42
+            uncached.load_data()
+            evaluator._executor._restrict_rec_training(uncached)
+            pd.testing.assert_frame_equal(fourth.interaction_df, uncached.interaction_df)
+            pd.testing.assert_frame_equal(fourth._rec_history_reference, uncached._rec_history_reference)
+            np.testing.assert_array_equal(fourth._rec_partition_state['membership'],
+                                          uncached._rec_partition_state['membership'])
+            snapshot_file = evaluator._search_snapshot
+            evaluator._discard_search_snapshot()
+            self.assertTrue(snapshot_file.closed)
+            self.assertEqual(evaluator.search_snapshot_bytes, 0)
+            failed_file = tempfile.TemporaryFile()
+            with patch('baselines.common.search_evaluator.tempfile.TemporaryFile', return_value=failed_file), \
+                    patch('baselines.common.search_evaluator.pickle.dump', side_effect=OSError('disk full')):
+                fifth = evaluator._patched_make_data_instance()
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    fifth.load_data()
+            self.assertTrue(failed_file.closed)
+            self.assertIsNone(evaluator._search_snapshot_key)
+
+    def test_prepared_full_pool_still_selects_search_queries(self):
+        from dppbench.dataset import RecData
+        from baselines.common.executor import TrainingExecutor
+        with tempfile.TemporaryDirectory() as temp:
+            directory = pathlib.Path(temp)
+            (directory/'data').mkdir()
+            (directory/'std_test').mkdir()
+            frame = pd.DataFrame({'user_id': [1, 2]*10, 'item_id': [1, 2]*10,
+                                  'timestamp': range(20), 'rating': [0, 1]*10})
+            frame.to_parquet(directory/'std_test/interaction_frozen.parquet', index=False)
+            frame.iloc[:2].assign(timestamp=[100, 101]).to_parquet(
+                directory/'std_test/std_test.parquet', index=False)
+            data = RecData('unit')
+            data.data_dir = str(directory/'data')
+            data.model_cfg = {'feature': {'target_col': 'rating', 'time_col': 'timestamp'},
+                              'train': {'val_ratio': .25, 'seed': 42}}
+            data.interaction_df = frame
+            data._prepare_validation()
+            history = data._rec_history_reference.copy()
+            data._rec_training_only = True
+            data._search_small_n = 6
+            executor = TrainingExecutor.__new__(TrainingExecutor)
+            executor._restrict_rec_training(data)
+            self.assertEqual(len(data.interaction_df), 6)
+            pd.testing.assert_frame_equal(data._rec_history_reference, history)
+            expected = data.interaction_df.copy()
+            executor._restrict_rec_training(data)
+            pd.testing.assert_frame_equal(data.interaction_df, expected)
+
+    def test_non_yelp_policy_loader_selects_queries_after_isolation(self):
+        from dppbench.dataset import RecData
+        from baselines.common.executor import TrainingExecutor
+        from baselines.common.search_evaluator import SearchPipelineEvaluator
+        from baselines.common.training_utils import isolate_training_data
+        with tempfile.TemporaryDirectory() as temp:
+            directory = pathlib.Path(temp)
+            (directory/'data').mkdir()
+            (directory/'std_test').mkdir()
+            frame = pd.DataFrame({'user_id': [1, 2]*10, 'item_id': [1, 2]*10,
+                                  'timestamp': range(20), 'rating': [0, 1]*10})
+            frame.to_parquet(directory/'std_test/interaction_frozen.parquet', index=False)
+            frame.iloc[:2].assign(timestamp=[100, 101]).to_parquet(
+                directory/'std_test/std_test.parquet', index=False)
+
+            def make_data():
+                data = RecData('unit')
+                data.data_dir = str(directory/'data')
+                data.model_cfg = {'feature': {'target_col': 'rating', 'time_col': 'timestamp'},
+                                  'train': {'val_ratio': .25, 'seed': 42}}
+                data._rec_training_only = True
+                def load():
+                    data.interaction_df = frame.copy()
+                    return data.interaction_df, None
+                data.load_data = load
+                return data
+
+            evaluator = SearchPipelineEvaluator.__new__(SearchPipelineEvaluator)
+            evaluator.data_name, evaluator.small_n, evaluator.seed = 'movielens', 6, 42
+            evaluator._orig_make_data_instance = make_data
+            evaluator._executor = TrainingExecutor.__new__(TrainingExecutor)
+            evaluator._executor._task_type = 'rec'
+            evaluator._executor.clear_data_cache = lambda: None
+            isolate_training_data(evaluator)
+            data = evaluator._executor._make_data_instance()
+            data.load_data()
+            self.assertFalse(data._validation_prepared)
+            self.assertEqual(len(data.interaction_df), 20)
+            evaluator._executor._restrict_rec_training(data)
+            self.assertEqual(len(data.interaction_df), 6)
+            self.assertEqual(len(data._rec_history_reference), 15)
+            self.assertEqual(data.partition_audit_['train_query_limit'], 4)
+            self.assertEqual(data.partition_audit_['val_query_limit'], 2)
+
+    def test_sequence_matches_original_for_ties_missing_times_and_query_order(self):
+        import bisect
+        import numpy as np
+        from dppbench.operators.feature_engineering.create_sequence import CreateSequence
+        rng = np.random.default_rng(42)
+        for datetime_times in (False, True):
+            history = pd.DataFrame({'user_id': rng.integers(0, 20, 300),
+                                    'item_id': rng.integers(0, 15, 300),
+                                    'timestamp': rng.integers(0, 30, 300),
+                                    'unused': ['large payload'] * 300, '__split__': 'train'})
+            query = pd.DataFrame({'user_id': [2, 1, 2, 99, 1], 'item_id': range(5),
+                                  'timestamp': [15., 7., 15., 29., float('nan')]}, index=[9, 7, 5, 3, 1])
+            if datetime_times:
+                history.timestamp = pd.to_datetime(history.timestamp, unit='s', utc=True)
+                query.timestamp = pd.to_datetime(query.timestamp, unit='s', utc=True)
+            expected = []
+            for row in query.itertuples():
+                group = history.loc[history.user_id == row.user_id].sort_values('timestamp', kind='stable')
+                stop = 0 if pd.isna(row.timestamp) else bisect.bisect_left(group.timestamp.tolist(), row.timestamp)
+                expected.append(group.item_id.tolist()[max(0, stop - 4):stop])
+            original_history, original_query = history.copy(), query.copy()
+            result = CreateSequence(max_len=4).transform_with_history(query, history)
+            self.assertEqual(result.item_id_seq.tolist(), expected)
+            pd.testing.assert_frame_equal(result.drop(columns='item_id_seq'), query.reset_index(drop=True))
+            pd.testing.assert_frame_equal(history, original_history)
+            pd.testing.assert_frame_equal(query, original_query)
+            self.assertIsNot(result.item_id_seq.iloc[0], result.item_id_seq.iloc[2])
+            from dppbench.rec_time_context import preserve_event_context
+            context_query = preserve_event_context(query, 'user_id', 'timestamp')
+            context_history = preserve_event_context(history, 'user_id', 'timestamp')
+            context_query['user_id'], context_history['user_id'] = 100, 200
+            context_query['timestamp'], context_history['timestamp'] = 0, 0
+            context_result = CreateSequence(max_len=4).transform_with_history(context_query, context_history)
+            self.assertEqual(context_result.item_id_seq.tolist(), expected)
+            history.loc[history.user_id == 19, 'timestamp'] = pd.NaT if datetime_times else float('nan')
+            with self.assertRaisesRegex(ValueError, 'non-null training timestamps'):
+                CreateSequence().transform_with_history(query, history)
+
     def test_restrict_prepared_rec_search_keeps_partition_and_history(self):
         import numpy as np
         from dppbench.dataset import RecData

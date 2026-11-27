@@ -111,13 +111,19 @@ def isolate_training_data(evaluator):
             path = Path(directory or "") / filename
             if not directory or not path.is_file():
                 raise FileNotFoundError(f"Policy training requires {path}; run scripts/build_std_test.py first")
-            frame = pd.read_parquet(path)
+            frame = (data.interaction_df if rec and getattr(data, '_rec_frozen_train_only', False)
+                     else pd.read_parquet(path))
             if not rec and hasattr(data, "_normalize_frozen_frame"):
                 frame = data._normalize_frozen_frame(frame)
             if "__split__" in frame and not frame["__split__"].eq("train").all():
                 raise ValueError(f"Frozen agent training pool contains held-out split markers: {path}")
             if rec:
                 data.interaction_df = frame
+                data._rec_frozen_train_only = True
+                # The executor owns fixed validation and query selection together.
+                # Preparing here would bypass small_n in its prepared-state branch.
+                data._validation_prepared = False
+                return data.interaction_df, getattr(data, "test_df", None)
             else:
                 data.train_df = frame
                 data.test_df = None

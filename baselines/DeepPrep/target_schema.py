@@ -69,6 +69,8 @@ class TargetSchema:
             f"target_col: {self.target_col}",
             f"required_tables: {list(self.required_tables)}",
             f"required_columns: {list(self.required_columns)}",
+            "required_columns is a minimum inclusion requirement, NOT a whitelist or column-order constraint.",
+            "Keep useful side-table and engineered features. Delete features only as a validation-scored hypothesis, not to match this list.",
             "constraints:",
         ]
         lines.extend(f"  - {item}" for item in self.constraints)

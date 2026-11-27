@@ -92,8 +92,24 @@ class DeepPrep:
         model_name: Optional[str] = None,
         config_path: Optional[str] = None,
         shared_repair: bool = True,
+        error_recovery: bool = True,
+        input_feedback: bool = True,
+        state_consistency: bool = True,
+        strict_selection: bool = True,
+        repetition_recovery: bool = False,
+        action_protocol: bool = False,
+        rich_guidance: bool = False,
+        strict_response_parse: bool = True,
     ) -> None:
         self.shared_repair = shared_repair
+        self.error_recovery = error_recovery
+        self.input_feedback = input_feedback
+        self.state_consistency = state_consistency
+        self.strict_selection = strict_selection
+        self.repetition_recovery = repetition_recovery
+        self.action_protocol = action_protocol
+        self.rich_guidance = rich_guidance
+        self.strict_response_parse = strict_response_parse
         cfg = load_baseline_config(
             config_path or default_config_path(__file__), CONFIG_KEYS
         )
@@ -182,6 +198,8 @@ class DeepPrep:
             device_map=self.device_map,
             enable_thinking=False,
             repetition_penalty=1.1,
+            action_stopping=getattr(self, "action_protocol", False),
+            diagnostics_dir=getattr(self, "output_dir", None),
         )
 
     def _infer_context(self, sandbox: Sandbox) -> DataContext:
@@ -191,6 +209,11 @@ class DeepPrep:
 
     # ------------------------------------------------------------------
     def run(self) -> dict:
+        from dppbench.operators.feature_engineering.select_feature import strict_selection_scope
+        with strict_selection_scope(self.strict_selection):
+            return self._run()
+
+    def _run(self) -> dict:
         t0 = time.time()
 
         # 1. Sandbox (also drives schema-based context inference)
@@ -201,6 +224,7 @@ class DeepPrep:
             small_n=self.small_n,
             seed=self.seed,
             model_name=self.model_name,
+            rich_profile=self.rich_guidance,
         )
         try:
             ctx = self._infer_context(sandbox)
@@ -245,6 +269,15 @@ class DeepPrep:
                 downstream_evaluator=agent_evaluator,
                 model_config=sandbox.model_config,
                 shared_repair=self.shared_repair,
+                diagnostics_dir=self.output_dir,
+                error_recovery=self.error_recovery,
+                input_feedback=self.input_feedback,
+                state_consistency=self.state_consistency,
+                strict_selection=self.strict_selection,
+                repetition_recovery=self.repetition_recovery,
+                action_protocol=self.action_protocol,
+                rich_guidance=self.rich_guidance,
+                strict_response_parse=self.strict_response_parse,
             )
             run = agent.run()
             pipeline: Pipeline = run.pipeline
@@ -252,6 +285,8 @@ class DeepPrep:
             if not self.shared_repair:
                 assign_dag_structure(pipeline, ctx)
             check_report = check_pipeline(pipeline, ctx)
+            if run.no_legal_candidate:
+                check_report.errors.insert(0, 'DeepPrep search produced no legal candidate; see agent_log.json')
             repaired = next((item for item in agent.repaired_candidates.values()
                              if item['pipeline'].hash() == pipeline.hash()), None)
             node = agent.tree.find_by_steps(pipeline.steps)
@@ -274,7 +309,7 @@ class DeepPrep:
         eval_metrics: dict = {}
         eval_fitness: Optional[float] = None
         eval_error: Optional[str] = None
-        if self.eval_full:
+        if self.eval_full and legal:
             evaluator = DeepPrepEvaluator(
                 task_dir=self.task_dir,
                 data_name=self.data_name,
@@ -331,6 +366,15 @@ class DeepPrep:
                     "checkpoint": self.llm_model,
                     "llm_runtime": llm.runtime_metadata(),
                     "downstream_feedback": self.downstream_feedback,
+                    "error_recovery": self.error_recovery,
+                    "input_feedback": self.input_feedback,
+                    "state_consistency": self.state_consistency,
+                    "strict_selection": self.strict_selection,
+                    "repetition_recovery": self.repetition_recovery,
+                    "action_protocol": self.action_protocol,
+                    "rich_guidance": self.rich_guidance,
+                    "strict_response_parse": self.strict_response_parse,
+                    "repeated_feedback_resets": agent.repeated_feedback_resets,
                     "downstream_eval_n": self.downstream_eval_n,
                     "candidate_scores": run.solution_attempts,
                 },

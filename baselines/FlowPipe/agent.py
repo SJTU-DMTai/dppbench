@@ -72,6 +72,7 @@ class GFNAgent:
             raise RuntimeError("FlowPipe context is not set")
         states, actions, masks, errors = [], [], [], []
         error_messages = []
+        action_entropies = []
         info = {}
         state = env.get_state_repr()
         done, reward = False, 1e-12
@@ -84,11 +85,14 @@ class GFNAgent:
                 error_messages.append('No feasible action remains under the mandatory contract and step budget')
                 break
             if greedy_rank is None:
-                action = torch.distributions.Categorical(logits=logits).sample()
+                distribution = torch.distributions.Categorical(logits=logits)
+                action = distribution.sample()
             else:
+                distribution = torch.distributions.Categorical(logits=logits)
                 legal_count = int(torch.isfinite(logits).sum().item())
                 rank = min(int(greedy_rank), max(0, legal_count - 1))
                 action = torch.topk(logits, k=rank + 1).indices[rank]
+            action_entropies.append(float(distribution.entropy().detach().item()))
             masks.append(env.get_action_mask().copy())
             states.append(encoded.detach().cpu())
             actions.append(int(action.item()))
@@ -106,6 +110,7 @@ class GFNAgent:
             "errors": errors, "reward": max(reward, 1e-12),
             "ctx": self.context.detach().cpu().squeeze(0),
             "error_messages": error_messages,
+            "action_entropies": action_entropies,
             "fitness": info.get('fitness'), "metrics": info.get('metrics') or {},
             "success": bool(done and info.get('fitness') is not None and not any(errors)),
         }

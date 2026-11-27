@@ -192,6 +192,7 @@ class DQNAgent:
             return {}
         samples = self.buffer.sample(batch_size)
         losses: dict[str, float] = {}
+        self.last_component_mode_losses = {}
         for mode in ForwardMode:
             for component, model in self.models.items():
                 loss = self._component_loss(samples, component, mode)
@@ -203,6 +204,7 @@ class DQNAgent:
                 before = probe.detach().clone()
                 model.optimizer.step()
                 self.component_updates = getattr(self, 'component_updates', 0) + 1
+                self.last_component_mode_losses[f"{component}:{mode.name}"] = float(loss.item())
                 self.component_parameter_changes = getattr(self, 'component_parameter_changes', 0) + int(not torch.equal(before, probe.detach()))
                 if mode == ForwardMode.GATED:
                     losses[component] = float(loss.item())
@@ -217,6 +219,7 @@ class DQNAgent:
         rewards = self._tensor([s[2] for s in samples], self.device)
         contexts = self._tensor(np.stack([s[3] for s in samples]), self.device)
         gated_loss = None
+        self.last_logical_mode_losses = {}
         for mode in ForwardMode:
             q_value = self.logical_model(states, contexts, mode).gather(
                 1, actions[:, None],
@@ -230,6 +233,7 @@ class DQNAgent:
             before = probe.detach().clone()
             self.logical_model.optimizer.step()
             self.logical_updates = getattr(self, 'logical_updates', 0) + 1
+            self.last_logical_mode_losses[mode.name] = float(loss.item())
             self.logical_parameter_changes = getattr(self, 'logical_parameter_changes', 0) + int(not torch.equal(before, probe.detach()))
             if mode == ForwardMode.GATED:
                 gated_loss = float(loss.item())

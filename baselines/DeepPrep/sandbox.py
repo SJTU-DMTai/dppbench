@@ -12,6 +12,7 @@ any previously visited node.
 from __future__ import annotations
 
 import os
+import json
 import pickle
 import random as _random
 import shutil
@@ -97,12 +98,14 @@ class Sandbox:
         small_n: int = 0,
         seed: int = 42,
         model_name: Optional[str] = None,
+        rich_profile: bool = False,
     ) -> None:
         self.task_dir = task_dir
         self.data_name = data_name
         self.data_dir = data_dir
         self.small_n = int(small_n) if small_n else 0
         self.seed = int(seed)
+        self.rich_profile = rich_profile
         self._executor = TrainingExecutor(task_dir, data_name=data_name, data_dir=data_dir,
                                           seed=self.seed, model_name=model_name)
         self.model_config = self._executor.get_model_config()
@@ -161,8 +164,13 @@ class Sandbox:
         return pickle.dumps(self.data, protocol=pickle.HIGHEST_PROTOCOL)
 
     def restore(self, snap: bytes) -> ObsState:
+        previous = self.data
         self.data = pickle.loads(snap)
-        return self._observe()
+        try:
+            return self._observe()
+        except Exception:
+            self.data = previous
+            raise
 
     def _context(self):
         if self.data is None:
@@ -187,6 +195,7 @@ class Sandbox:
             return ExecutionResult(success=True, obs=self._observe(), applied_ops=[])
 
         pre_snapshot = self.snapshot()
+        before_profile = self._profile_for_delta() if getattr(self, "rich_profile", False) else None
         pipe = pipeline.copy() if pipeline is not None else Pipeline(steps=[PipelineStep.from_dict(s.to_dict()) for s in steps])
         ctx = self._context()
         try:
@@ -222,6 +231,19 @@ class Sandbox:
                 )
             else:
                 self.data.run_pre_process(chain_path)
+            # Observation and snapshot creation are part of the execution transaction.
+            obs = self._observe()
+            if before_profile is not None:
+                from .training_profile import profile_delta
+                after_profile = self._profile_for_delta()
+                before_cols, after_cols = before_profile.pop("columns"), after_profile.pop("columns")
+                delta = profile_delta(before_profile, after_profile)
+                left_cols, right_cols = set(before_cols), set(after_cols)
+                delta.update(added_columns=[c for c in after_cols if c not in left_cols][:32],
+                             dropped_columns=[c for c in before_cols if c not in right_cols][:32],
+                             operators=[s.op for s in steps])
+                obs.text += "\nOperator training delta: " + json.dumps(delta, default=str)
+            snapshot = self.snapshot()
         except BudgetExceededError:
             self.data = pickle.loads(pre_snapshot)
             raise
@@ -237,8 +259,8 @@ class Sandbox:
         applied = [s.op for s in steps]
         return ExecutionResult(
             success=True,
-            obs=self._observe(),
-            snapshot=self.snapshot(),
+            obs=obs,
+            snapshot=snapshot,
             applied_ops=applied,
         )
 
@@ -257,15 +279,18 @@ class Sandbox:
                 shape=(0, 0), columns=[], dtypes={}, head=[],
                 null_ratio=0.0, text="(no primary table available)", tables={},
             )
+        self._require_unique_columns(df, "primary")
         df = self._visible_frame(df)
         cols = [str(c) for c in df.columns]
         dtypes = {c: str(df[c].dtype) for c in cols}
         try:
-            null_ratio = float(df.isnull().mean().mean())
+            sample = self._feature_sample(df, 512, 16) if getattr(self, "rich_profile", False) else df
+            null_ratio = float(sample.isnull().mean().mean())
         except Exception:
             null_ratio = 0.0
         try:
-            head = df.head(self.SAMPLE_ROWS).to_dict(orient="records")
+            sample = self._feature_sample(df, self.SAMPLE_ROWS, self.MAX_COLS_IN_TEXT) if getattr(self, "rich_profile", False) else df
+            head = sample.head(self.SAMPLE_ROWS).to_dict(orient="records")
             head = [
                 {k: _truncate_value(v) for k, v in row.items()}
                 for row in head
@@ -298,15 +323,18 @@ class Sandbox:
         for name, table in named.items():
             if table is None or not hasattr(table, "columns"):
                 continue
+            self._require_unique_columns(table, name)
             table = self._visible_frame(table)
             cols = [str(c) for c in table.columns]
             dtypes = {c: str(table[c].dtype) for c in cols}
             try:
-                null_ratio = float(table.isnull().mean().mean())
+                sample = self._feature_sample(table, 512, 16) if getattr(self, "rich_profile", False) else table
+                null_ratio = float(sample.isnull().mean().mean())
             except Exception:
                 null_ratio = 0.0
             try:
-                rows = table.head(self.SAMPLE_ROWS).to_dict(orient="records")
+                sample = self._feature_sample(table, self.SAMPLE_ROWS, self.MAX_COLS_IN_TEXT) if getattr(self, "rich_profile", False) else table
+                rows = sample.head(self.SAMPLE_ROWS).to_dict(orient="records")
                 rows = [{k: _truncate_value(v) for k, v in row.items()} for row in rows]
             except Exception:
                 rows = []
@@ -316,31 +344,141 @@ class Sandbox:
                 "dtypes": dtypes,
                 "null_ratio": null_ratio,
                 "head": rows,
+                "training_profile": self._training_profile(table),
             }
+            if getattr(self, "rich_profile", False) and len(result) <= 4:
+                result[str(name)]["feature_profile"] = self._rich_training_profile(table)
+        return result
+
+    def _label_columns(self):
+        targets = set()
+        for cfg in (getattr(self.data, "model_cfg", {}) or {}, getattr(self, "model_config", {}) or {}):
+            target = (cfg.get("feature", {}) or {}).get("target_col")
+            if target:
+                targets.add(target)
+        for target in (getattr(self.data, "target_col", None),
+                       getattr(getattr(self, "_ctx", None), "target_col", None)):
+            if target:
+                targets.add(target)
+        return list(targets)
+
+    def _feature_sample(self, frame, rows, columns):
+        labels = set(self._label_columns())
+        selected = [c for c in frame.columns if c not in labels][:columns]
+        return frame.head(rows).loc[:, selected]
+
+    def _rich_training_profile(self, table):
+        from .training_profile import profile_features
+        ctx = getattr(self, "_ctx", None)
+        keys = [getattr(ctx, name, None) for name in ("time_col", "id_col", "user_col", "item_col")]
+        for source in getattr(ctx, "tables", {}).values():
+            for pair in source.join_keys_to_primary:
+                keys.extend((pair.get("primary"), pair.get("secondary")))
+        return profile_features(table, exclude_columns=self._label_columns(),
+                                key_columns=list(dict.fromkeys(k for k in keys if k)))
+
+    def _profile_for_delta(self):
+        from .training_profile import MAX_ROWS
+        frame = self._primary_df()
+        if frame is None:
+            return dict(columns=[], rows=0, features={})
+        # Only materialize a bounded row sample for the extra pre-execution profile.
+        if "__split__" in frame:
+            mask = frame["__split__"].eq("train")
+            rows = int(mask.sum())
+            positions = mask.to_numpy().nonzero()[0][:MAX_ROWS]
+            visible = self._visible_frame(frame.iloc[positions])
+        else:
+            rows = len(frame)
+            visible = self._visible_frame(frame.head(MAX_ROWS))
+        result = self._rich_training_profile(visible)
+        result["rows"] = rows
+        result["columns"] = [str(c) for c in visible if c not in self._label_columns()]
         return result
 
     @staticmethod
+    def _require_unique_columns(frame, table):
+        if not frame.columns.is_unique:
+            duplicates = frame.columns[frame.columns.duplicated()].unique().tolist()
+            raise ValueError(f"Table {table!r} has duplicate columns: {duplicates}; fix the creating operator.")
+
+    @staticmethod
     def _visible_frame(frame):
-        """Do not expose frozen-test statistics or examples to the LLM."""
+        """Profile training rows only; never validation or frozen-test rows."""
         if "__split__" in frame.columns:
-            frame = frame.loc[frame["__split__"] != "std_test"]
-        return frame.drop(columns="__split__", errors="ignore")
+            frame = frame.loc[frame["__split__"].eq("train")]
+        return frame.drop(columns=[c for c in frame.columns
+                                  if c == '__split__' or str(c).startswith('__dppbench_')], errors="ignore")
+
+    def _training_profile(self, frame):
+        import numpy as np
+        types = getattr(self.data, 'col_types', {})
+        cfg = getattr(self.data, 'model_cfg', {}) or {}
+        configured = (cfg.get('feature', {}).get('seq_cols', {}) or {})
+        total_rows = len(frame)
+        sampled = getattr(self, "rich_profile", False)
+        if sampled:
+            from .training_profile import MAX_ROWS, MAX_COLUMNS
+            labels = self._label_columns()
+            sequences = [c for c in frame if c not in labels and
+                         (c in configured or types.get(c) == "categorical_list")][:8]
+            features = [c for c in frame if c not in labels][:MAX_COLUMNS]
+            frame = frame.head(MAX_ROWS).loc[:, list(dict.fromkeys(features + sequences))]
+        missing = frame.isna().mean() if len(frame) else frame.isna().sum().astype(float)
+        feature = cfg.get('feature', {})
+        target = feature.get('target_col', getattr(self.data, 'target_col', None))
+        labels = self._label_columns() if getattr(self, "rich_profile", False) else [target]
+        features = [c for c in frame if c not in labels]
+        sequences = {}
+        for col in frame.columns:
+            if col in labels:
+                continue
+            if col not in configured and types.get(col) != 'categorical_list':
+                continue
+            lengths = np.fromiter((len(v) if isinstance(v, (list, tuple, np.ndarray)) else 0
+                                   for v in frame[col]), dtype=np.int64, count=len(frame))
+            sequences[col] = dict(nonempty_ratio=float((lengths > 0).mean()) if len(lengths) else 0.,
+                                  length_quantiles=dict(zip(('min', 'p50', 'p90', 'max'),
+                                      np.quantile(lengths, [0, .5, .9, 1]).tolist() if len(lengths) else [0.] * 4)))
+        top = missing.loc[features].sort_values(ascending=False).head(20)
+        result = dict(scope='training_rows_only', rows=total_rows,
+                      feature_missing_rates={str(c): float(v) for c, v in top.items() if v > 0},
+                      missing_feature_count=int((missing.loc[features] > 0).sum()),
+                      sequences=sequences)
+        if sampled:
+            result.update(statistic_scope="first_training_rows_and_bounded_columns_sample",
+                          sampled_rows=len(frame), sampled_feature_count=len(features))
+        return result
 
     def _render_text(self, tables: dict) -> str:
-        lines = [f"materialized_tables: {list(tables)}"]
-        for name, profile in tables.items():
+        names = list(tables)
+        if getattr(self, "rich_profile", False):
+            names = names[:4]
+        lines = [f"materialized_tables: {names}"]
+        if len(names) < len(tables):
+            lines.append(f"additional_tables_omitted_from_profile: {len(tables) - len(names)}")
+        for name in names:
+            profile = tables[name]
             cols = profile["columns"]
             col_view = cols[: self.MAX_COLS_IN_TEXT]
             more = "" if len(cols) <= self.MAX_COLS_IN_TEXT else f" (+{len(cols) - self.MAX_COLS_IN_TEXT} more)"
             n_rows, n_cols = profile["shape"]
-            lines.append(f"table {name}: rows={n_rows} cols={n_cols} null_ratio_mean={profile['null_ratio']:.4f}")
+            ratio_name = "sampled_feature_null_ratio" if getattr(self, "rich_profile", False) else "null_ratio_mean"
+            lines.append(f"table {name}: rows={n_rows} cols={n_cols} {ratio_name}={profile['null_ratio']:.4f}")
             lines.append(f"  columns ({len(cols)}){more}:")
             for col in col_view:
                 lines.append(f"    - {col}: {profile['dtypes'][col]}")
             categorical = [c for c in cols if categorical_dtype(profile['dtypes'][c])]
+            if getattr(self, "rich_profile", False):
+                categorical = categorical[:self.MAX_COLS_IN_TEXT]
             lines.append(f"  categorical_columns: {categorical}")
-            rows = [{c: row[c] for c in col_view if c in row} for row in profile['head']]
-            lines.append(f"  sample_rows (displayed columns only): {rows}")
+            training_profile = profile.get('training_profile', {})
+            lines.append(f"  training_profile: {training_profile}")
+            if training_profile.get('sequences'):
+                lines.append("  Empty histories are valid for events without earlier training observations. "
+                             "Use the length distribution, not the first rows, to diagnose sequences.")
+            if profile.get("feature_profile"):
+                lines.append("  bounded_feature_profile: " + json.dumps(profile["feature_profile"], default=str))
         return "\n".join(lines)
 
 

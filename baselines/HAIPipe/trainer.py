@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from .agent import Transition
+import time
+from baselines.common.search_diagnostics import append_record
 
 
 class HAIPipeTrainer:
@@ -16,6 +18,7 @@ class HAIPipeTrainer:
         self.optimizer_steps = {}
         self.loss_totals = {}
         self.last_losses = {}
+        self.diagnostics_path = None
 
     def training_statistics(self):
         return {
@@ -33,12 +36,16 @@ class HAIPipeTrainer:
             self.agent.add_transition(Transition(**item))
             self.frames += 1
             if len(self.agent.buffer.items) > self.batch_size and self.frames % self.train_interval == 0:
+                started = time.monotonic()
                 losses = self.agent.learn(self.batch_size, self.gamma, self.logic_batch_size)
                 self.learn_calls += 1
                 for name, loss in losses.items():
                     self.optimizer_steps[name] = self.optimizer_steps.get(name, 0) + 1
                     self.loss_totals[name] = self.loss_totals.get(name, 0.0) + loss
                     self.last_losses[name] = loss
+                append_record(self.diagnostics_path, {"frame": self.frames,
+                              "losses": losses, "seconds": time.monotonic()-started,
+                              "learn_calls": self.learn_calls})
         return losses
 
 

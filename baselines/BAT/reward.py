@@ -1,7 +1,8 @@
 """BAT reward model.
 
-The DPPBench default combines target-column recall with sampled validation
-fitness. Setting use_downstream=False restores the original schema-only reward.
+Native mode combines target-column recall with sampled validation fitness.
+The validation extension uses fitness only, with one fixed reference scale for
+error metrics. Setting use_downstream=False in native mode is schema-only.
 
   reward = alpha * column_similarity
          + beta  * downstream_metric  (task-metric reward)
@@ -69,6 +70,17 @@ class BATRewardConfig:
     use_downstream: bool = True
     use_llm_judge: bool = False
     columns_match_threshold: float = 1.0  # compatibility; exact equality is used
+    mode: str = "native"
+    error_reward_scale: Optional[float] = None
+
+    def __post_init__(self):
+        if self.mode not in ("native", "validation"):
+            raise ValueError("BAT reward mode must be native or validation")
+        if self.mode == "validation" and not self.use_downstream:
+            raise ValueError("Validation reward requires downstream evaluation")
+        if self.error_reward_scale is not None and (
+                not math.isfinite(self.error_reward_scale) or self.error_reward_scale <= 0):
+            raise ValueError("error_reward_scale must be positive and finite")
 
 
 class BATReward:
@@ -93,6 +105,18 @@ class BATReward:
         self.downstream_evaluator = downstream_evaluator
         self.llm = llm
         self.config = config or BATRewardConfig()
+        self.error_reward_scale = self.config.error_reward_scale
+
+    def _performance_reward(self, fitness, metric):
+        if self.config.mode == "validation" and metric in {"rmse", "mse", "mae", "logloss"}:
+            error = -float(fitness)
+            if error < 0:
+                raise ValueError("Error-metric fitness must be negated")
+            if self.error_reward_scale is None:
+                # Fix one reference for this run; never rescale previously backed-up rewards.
+                self.error_reward_scale = error if error > 0 else 1.0
+            return self.error_reward_scale / (self.error_reward_scale + error)
+        return fitness_to_reward(fitness, metric)
 
     # ------------------------------------------------------------------
     def score(self, end_node: MCTSNode) -> tuple[float, dict]:
@@ -145,7 +169,7 @@ class BATReward:
             if downstream_fitness is None or not math.isfinite(downstream_fitness):
                 downstream_error = downstream_error or "downstream evaluation returned no finite validation fitness"
             elif downstream_error is None:
-                downstream_score = fitness_to_reward(
+                downstream_score = self._performance_reward(
                     downstream_fitness, self.downstream_evaluator.metric_key
                 )
         elif cfg.use_downstream and self.downstream_evaluator is None:
@@ -158,6 +182,8 @@ class BATReward:
         breakdown["metric_name"] = getattr(self.downstream_evaluator, "metric_key", None)
         breakdown["downstream_metrics"] = downstream_metrics
         breakdown["downstream_error"] = downstream_error
+        breakdown["reward_mode"] = cfg.mode
+        breakdown["error_reward_scale"] = self.error_reward_scale
 
         # ---- 3. LLM judge (optional) -----------------------------------
         llm_score = 0.0
@@ -196,7 +222,10 @@ class BATReward:
         weighted_beta = cfg.beta if cfg.use_downstream else 0.0
         weighted_gamma = cfg.gamma if cfg.use_llm_judge else 0.0
         denom = weighted_alpha + weighted_beta + weighted_gamma
-        if denom <= 0:
+        if cfg.mode == "validation":
+            # Schema is enforced by the legality gate, not a soft feature-retention bonus.
+            reward = downstream_score
+        elif denom <= 0:
             reward = 0.0
         else:
             reward = (

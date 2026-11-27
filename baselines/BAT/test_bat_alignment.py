@@ -51,6 +51,231 @@ def _ctx() -> DataContext:
 
 
 class BATAlignmentTest(unittest.TestCase):
+    def test_sibling_revision_reads_parent_state_after_end_score_resets_root(self):
+        for enabled in (False, True):
+            with self.subTest(state_consistency=enabled):
+                sandbox = SimpleNamespace(state="root")
+                sandbox.snapshot = lambda: sandbox.state
+                sandbox.restore = lambda saved: setattr(sandbox, "state", saved)
+                reward = Mock()
+                reward.score.side_effect = lambda node: (
+                    setattr(sandbox, "state", "root") or .5, {})
+                parent = MCTSNode(MCTSNodeType.TRANSFORMATION,
+                                  pipeline_steps=[PipelineStep("HandleMV")])
+                solver = MCTSSolver(Mock(), _ctx(), sandbox, reward, verbose=False,
+                                   search_mode="validation", state_consistency=enabled)
+                observed = []
+
+                def restore(node):
+                    sandbox.state = "transformed parent"
+                    return True
+
+                def revision(node, action_ctx):
+                    observed.append(sandbox.state)
+                    return []
+
+                with patch.object(solver, "_restore_node_state", side_effect=restore), \
+                     patch("baselines.BAT.mcts.evaluate_downstream_feedback"), \
+                     patch.object(EndAction, "create_children_nodes", side_effect=lambda node, context: [
+                         MCTSNode(MCTSNodeType.END, parent=node,
+                                  final_pipeline_steps=[PipelineStep("HandleMV")])]), \
+                     patch.object(TransformationRevisionAction, "create_children_nodes", side_effect=revision):
+                    solver.expand(parent)
+                self.assertEqual(observed, ["transformed parent" if enabled else "root"])
+                reward.score.assert_called_once()
+
+    def test_parent_snapshot_is_restored_after_downstream_feedback_mutates_state(self):
+        sandbox = SimpleNamespace(state="root")
+        sandbox.snapshot = lambda: sandbox.state
+        sandbox.restore = lambda saved: setattr(sandbox, "state", saved)
+        solver = MCTSSolver(Mock(), _ctx(), sandbox, Mock(), verbose=False, search_mode="validation")
+        parent = MCTSNode(MCTSNodeType.TRANSFORMATION)
+        seen = []
+
+        class ObserveAction:
+            def create_children_nodes(self, node, action_ctx):
+                seen.append(sandbox.state)
+                return []
+
+        def restore(node):
+            sandbox.state = "parent"
+            return True
+
+        with patch.object(solver, "_restore_node_state", side_effect=restore), \
+             patch("baselines.BAT.mcts.evaluate_downstream_feedback",
+                   side_effect=lambda *args: setattr(sandbox, "state", "root")), \
+             patch("baselines.BAT.mcts.get_valid_action_space_for_node", return_value=[ObserveAction]):
+            solver.expand(parent)
+        self.assertEqual(seen, ["parent"])
+
+    def test_failed_sibling_restore_keeps_completed_end_without_revision_call(self):
+        sandbox = Mock()
+        sandbox.snapshot.return_value = b"parent"
+        sandbox.restore.side_effect = [None, ValueError("snapshot restore failed")]
+        reward = Mock()
+        reward.score.return_value = (.5, {})
+        solver = MCTSSolver(Mock(), _ctx(), sandbox, reward, verbose=False, search_mode="validation")
+        parent = MCTSNode(MCTSNodeType.TRANSFORMATION)
+        with patch.object(solver, "_restore_node_state", return_value=True), \
+             patch("baselines.BAT.mcts.evaluate_downstream_feedback"), \
+             patch.object(EndAction, "create_children_nodes", return_value=[
+                 MCTSNode(MCTSNodeType.END, parent=parent,
+                          final_pipeline_steps=[PipelineStep("HandleMV")])]), \
+             patch.object(TransformationRevisionAction, "create_children_nodes") as revision:
+            children = solver.expand(parent)
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].reward_value, .5)
+        revision.assert_not_called()
+
+    def test_collision_is_a_failed_candidate_available_to_revision(self):
+        import pandas as pd
+        from baselines.DeepPrep.test_sandbox_transactions import TransactionData
+        with tempfile.TemporaryDirectory() as folder:
+            sandbox = Sandbox.__new__(Sandbox)
+            sandbox.data = TransactionData()
+            sandbox.data.train_df["existing"] = [5, 6]
+            original = sandbox.data.train_df.copy()
+            sandbox.task_type = "tabular"
+            sandbox.seed = 42
+            sandbox._tmpdir = folder
+            sandbox._ctx = _ctx()
+            sandbox._initial_snapshot = sandbox.snapshot()
+            # Execute the real renaming operation while retaining BAT's full candidate contract.
+            def execute(data, path):
+                from dppbench.operators.integration.rename_column import RenameColumn
+                data.train_df = RenameColumn({"x": "existing"}).transform(data.train_df)
+            llm = Mock()
+            llm.chat.return_value = json.dumps({"pipeline": [
+                {"op": "HandleMV", "params": {}}, {"op": "LabelEncode", "params": {}},
+                {"op": "RenameColumn", "params": {"rename_map": {"x": "existing"}}}]})
+            action = ActionContext(llm, _ctx(), sandbox, random.Random(1), n_action_samples=1)
+            with patch.object(TransactionData, "run_pre_process", execute):
+                child = TransformationAction().create_children_nodes(
+                    MCTSNode(MCTSNodeType.IDENTIFY_COLUMN_FUNCTIONS), action)[0]
+            self.assertIn("duplicate columns", child.exec_error)
+            pd.testing.assert_frame_equal(sandbox.data.train_df, original)
+            self.assertIn(TransformationRevisionAction, get_valid_action_space_for_node(child))
+
+    def test_orchestrator_mode_defaults_preserve_schema_only_option(self):
+        from baselines.BAT.bat import BAT
+        with tempfile.TemporaryDirectory() as folder:
+            runner = BAT("task", "unit", output_dir=folder, verbose=False)
+            self.assertEqual(runner.search_mode, "validation")
+            runner = BAT("task", "unit", output_dir=folder, verbose=False, use_downstream=False)
+            self.assertEqual(runner.search_mode, "native")
+            with self.assertRaisesRegex(ValueError, "requires downstream"):
+                BAT("task", "unit", output_dir=folder, use_downstream=False, search_mode="validation")
+
+    def test_reward_scale_validation_and_zero_error(self):
+        for scale in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                BATRewardConfig(mode="validation", error_reward_scale=scale)
+        reward = BATReward(_ctx(), object(), config=BATRewardConfig(mode="validation"))
+        self.assertEqual(reward._performance_reward(0., "rmse"), 1.)
+        self.assertEqual(reward.error_reward_scale, 1.)
+        self.assertEqual(reward._performance_reward(-1., "rmse"), .5)
+
+    def test_validation_mode_revises_even_after_schema_match(self):
+        parent = MCTSNode(MCTSNodeType.TRANSFORMATION, columns_match=True)
+        self.assertNotIn(TransformationRevisionAction, get_valid_action_space_for_node(parent))
+        self.assertIn(TransformationRevisionAction,
+                      get_valid_action_space_for_node(parent, continue_after_schema_match=True))
+
+    def test_validation_reward_has_fixed_scale_and_no_schema_bonus(self):
+        sandbox = Mock()
+        sandbox._initial_snapshot = b'initial'
+        sandbox.execute_chain.return_value.success = True
+        evaluator = Mock(metric_key='rmse')
+        evaluator.evaluate_for_agent.side_effect = [
+            (-120., {'rmse': 120.}, None), (-155., {'rmse': 155.}, None),
+            (-100., {'rmse': 100.}, None)]
+        reward = BATReward(_ctx(), sandbox, downstream_evaluator=evaluator,
+                           config=BATRewardConfig(mode="validation"))
+        with patch('baselines.BAT.reward.expected_target_columns', return_value=['x', 'optional']), patch(
+            'baselines.BAT.reward._sandbox_columns', return_value=['x']):
+            values = []
+            for _ in range(3):
+                node = MCTSNode(MCTSNodeType.END, final_pipeline_steps=[PipelineStep('HandleMV')])
+                value, breakdown = reward.score(node)
+                self.assertEqual(breakdown["error_reward_scale"], 120.)
+                self.assertEqual(breakdown["column_similarity"], .5)
+                values.append(value)
+        self.assertAlmostEqual(values[0], .5)
+        self.assertAlmostEqual(values[1], 120./275.)
+        self.assertAlmostEqual(values[2], 120./220.)
+        self.assertGreater(values[0]-values[1], .05)
+
+    def test_validation_mode_final_selection_uses_raw_fitness(self):
+        solver = MCTSSolver(object(), _ctx(), object(), object(), max_rollout_steps=1,
+                           verbose=False, search_mode="validation", early_stop_n_paths=1)
+        def expand(root):
+            for fitness, reward, method, error in ((-.8, .99, "mean", None),
+                                                    (-.6, .2, "median", None),
+                                                    (1., 1., "mode", "failed")):
+                root.children.append(MCTSNode(
+                    MCTSNodeType.END, parent=root, reward_value=reward,
+                    downstream_fitness=fitness, downstream_error=error,
+                    final_pipeline_steps=[PipelineStep("HandleMV", params={"method": method})]))
+            return root.children
+        with patch.object(solver, "expand", side_effect=expand):
+            result = solver.solve()
+        self.assertEqual(result.best_node.downstream_fitness, -.6)
+
+    def test_graph_schema_reward_uses_training_frame(self):
+        import pandas as pd
+        from baselines.BAT.action import _sandbox_columns, expected_target_columns
+        ctx = _ctx()
+        ctx.task_type = "graph"
+        frame = pd.DataFrame({"x": [1.0], "target": [0]})
+        sandbox = SimpleNamespace(task_type="graph", data=SimpleNamespace(train_df=frame))
+        self.assertEqual(_sandbox_columns(sandbox), list(frame.columns))
+        self.assertCountEqual(expected_target_columns(ctx), frame.columns)
+
+    def test_failed_terminal_replay_cannot_win_zero_reward_tie(self):
+        for valid in (False, True):
+            solver = MCTSSolver(object(), _ctx(), object(), object(), max_rollout_steps=1, verbose=False)
+            def expand(root):
+                for error in (["MergeError", None] if valid else ["MergeError"]):
+                    root.children.append(MCTSNode(
+                        MCTSNodeType.END, parent=root, reward_value=0.0, exec_error=error,
+                        final_pipeline_steps=[PipelineStep("HandleMV")],
+                    ))
+                return root.children
+            with self.subTest(valid=valid), patch.object(solver, "expand", side_effect=expand):
+                result = solver.solve()
+                self.assertEqual(len(result.selected_nodes), int(valid))
+                if valid:
+                    self.assertIsNone(result.best_node.exec_error)
+                else:
+                    self.assertIsNone(result.best_node)
+
+    def test_repeated_aggregates_preserve_features_and_rows(self):
+        import pandas as pd
+        from dppbench.operators.integration.join_table import JoinTable
+        frame = pd.DataFrame({"SK_ID_CURR": [20, 10, 30]})
+        for index in range(6):
+            history = pd.DataFrame({"SK_ID_CURR": [10, 10, 20],
+                                    "SK_ID_PREV": [100*index+1, 100*index+3, 100*index+5]})
+            frame = JoinTable(method="agg", aux_df=history, key_col="SK_ID_CURR").transform(frame)
+        self.assertEqual(frame["SK_ID_CURR"].tolist(), [20, 10, 30])
+        self.assertEqual(frame.shape, (3, 19))
+        self.assertTrue(frame.columns.is_unique)
+        for index in range(6):
+            suffix = f"__join{index+1}" if index else ""
+            self.assertEqual(frame[f"SK_ID_PREV_mean{suffix}"].tolist()[:2],
+                             [100*index+5, 100*index+2])
+            self.assertTrue(pd.isna(frame[f"SK_ID_PREV_mean{suffix}"].iloc[2]))
+
+    def test_graph_catalog_and_function_families_use_safe_operators(self):
+        from baselines.BAT.operator_catalog import function_family_descriptions
+        catalog = format_op_descriptions('graph')
+        families = function_family_descriptions('graph')
+        for name in ('JoinTable', 'HandleMV', 'LabelEncode'):
+            self.assertIn(name, catalog)
+            self.assertIn(name, families)
+        for name in ('SampleNegative', 'AugmentNoise', 'Oversample', 'Undersample'):
+            self.assertNotIn(name, families)
+
     def test_tabular_examples_cover_all_object_columns(self):
         examples = format_mandatory_examples(_ctx())
         self.assertIn('LabelEncode(cols=None)', examples)
@@ -144,6 +369,8 @@ class BATAlignmentTest(unittest.TestCase):
 
     def test_sandbox_loads_frozen_data_before_sampling(self):
         data = Mock()
+        data._has_std_test = False
+        data._skip_std_test_loading = False
         events = []
         data.load_data.side_effect = lambda: events.append('load')
         data.load_std_test_frozen.side_effect = lambda: events.append('frozen')

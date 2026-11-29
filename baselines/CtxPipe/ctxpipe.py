@@ -248,7 +248,8 @@ class CtxPipe:
             raise ValueError("Target output must not overwrite the shared pretrained checkpoint")
         source_provenance = {}
         if self.training_mode != "scratch":
-            source_provenance = load_pretrained(agent, source_path, agent.checkpoint_metadata)
+            source_provenance = load_pretrained(agent, source_path, agent.checkpoint_metadata,
+                report_path=os.path.join(self.output_dir, 'checkpoint_compatibility.json'))
         agent.provenance = {"mode": self.training_mode, "target_task": self.data_name,
                             "source_model": policy_model, "target_model": model_name,
                             "cross_model_transfer": policy_model != model_name, "fallback_reason": fallback_reason,

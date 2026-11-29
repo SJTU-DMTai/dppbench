@@ -137,16 +137,25 @@ class SharedRepairTest(unittest.TestCase):
         ctx.tables['lookup'] = TableContext('lookup', 'secondary', dtypes={'id': 'int64', 'value': 'float64'},
                                             join_keys_to_primary=[{'primary': 'id', 'secondary': 'id'}],
                                             join_key_unique={'id': True})
-        original = Pipeline(steps=[PipelineStep('HandleMV', id='clean', prev=['raw'])],
-                            sources=[{'id': 'raw', 'table': 'main'}], train_prev=['clean'])
+        # Reserve s1 as an operator ID to also check collision avoidance.
+        original = Pipeline(steps=[PipelineStep('HandleMV', id='s1', prev=['s0'])],
+                            sources=[{'id': 's0', 'table': 'main'}], train_prev=['s1'])
         effective, report = complete_pipeline(original, ctx)
         join = effective.steps[0]
         self.assertEqual(join.op, 'JoinTable')
-        self.assertEqual(join.prev[0], 'raw')
+        self.assertEqual(join.prev[0], 's0')
         self.assertEqual(len(join.prev), 2)
         self.assertEqual(effective.steps[1].prev, [join.id])
-        self.assertEqual(original.steps[0].prev, ['raw'])
+        self.assertEqual(original.steps[0].prev, ['s0'])
         self.assertTrue(check_pipeline(effective, ctx).valid, check_pipeline(effective, ctx).errors)
+        from dppbench.dataset import RecData
+        import yaml
+        spec = yaml.safe_load(effective.to_yaml())['dag']
+        lookup = object()
+        ids, tables = RecData('repair-test')._relation_dag_sources(
+            spec, {'main': None, 'lookup': lookup})
+        self.assertEqual(ids, ['s0', 's2'])
+        self.assertIs(tables['s2'], lookup)
 
 
 if __name__ == '__main__':

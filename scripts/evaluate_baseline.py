@@ -847,6 +847,9 @@ def _write_csv(rows: list[dict[str, Any]], path: str) -> None:
 
 
 def _canonical_baseline_name(name: str) -> str:
+    # Keep existing experiment commands compatible with the adapted method name.
+    if name.strip().casefold() == 'llmautodp':
+        return 'LLM-AutoDP-Adapted'
     for canonical in BASELINE_CONFIGS:
         if canonical.casefold() == name.strip().casefold():
             return canonical

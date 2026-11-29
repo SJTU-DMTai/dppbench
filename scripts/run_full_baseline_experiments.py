@@ -29,7 +29,9 @@ def parse_args():
     parser.add_argument("--pretrained_dir", type=Path,
                         default=ROOT / "ckpts/pretrained/seed42_v3_retry_20261029_211708",
                         help="CtxPipe and HAIPipe pretrained root")
-    parser.add_argument("--qwen3_model_path", type=Path, default=ROOT / "ckpts/Qwen3-8B")
+    parser.add_argument("--qwen3_model_path", type=Path,
+                        default=Path(os.environ.get("DPPBENCH_QWEN3_MODEL_PATH",
+                            "/mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B")))
     parser.add_argument("--data_dir", type=Path, default=ROOT / "dppbench/tasks")
     parser.add_argument("--output_dir", type=Path,
                         default=ROOT / "outputs" / datetime.now().strftime("full_finetune_%Y%m%d_%H%M%S"))
@@ -37,6 +39,8 @@ def parse_args():
     parser.add_argument("--finetune_frames", type=int, default=2000)
     parser.add_argument("--finetune_epochs", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--log_dir", type=Path, default=None,
+                        help="Optional per-task log directory; filenames are <task>_<baseline>_seed<seed>.log")
     parser.add_argument("--threads", type=int, default=4)
     return parser.parse_args()
 
@@ -129,7 +133,7 @@ def main():
                        "--baseline", baseline, "--data_names", task, "--model", model,
                        "--training_mode", args.training_mode, "--pretrained_dir", str(pretrained),
                        "--data_dir", str(args.data_dir), "--gpu_id", gpu, "--seed", str(args.seed),
-                       "--small_n", "0", "--no-fast_train", "--skip_build",
+                       "--small_n", "30000", "--fast_train", "--skip_build",
                        "--finetune_frames", str(args.finetune_frames),
                        "--finetune_epochs", str(args.finetune_epochs),
                        "--output_dir", str(args.output_dir), "--output_csv", str(folder / "metrics.csv")]
@@ -141,7 +145,10 @@ def main():
             (folder / "command.json").write_text(json.dumps(command, indent=2))
             print(f"START GPU={gpu} {baseline}/{task}/{model}", flush=True)
             try:
-                with (folder / "launch.log").open("w") as log:
+                log_path = (args.log_dir / f"{task}_{baseline}_seed{args.seed}.log"
+                            if args.log_dir is not None else folder / "launch.log")
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("w") as log:
                     with lock:
                         if stop.is_set():
                             break

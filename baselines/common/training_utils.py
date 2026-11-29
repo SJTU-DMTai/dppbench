@@ -56,15 +56,50 @@ def contract(baseline, env, model, encoder=None):
     return result
 
 
-def load_pretrained(agent, path, expected):
+def checkpoint_contract_differences(actual, expected, prefix=""):
+    """Compare contracts structurally, retaining actionable field-level evidence."""
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        differences = []
+        for key in sorted(set(actual) | set(expected)):
+            field = f"{prefix}.{key}" if prefix else str(key)
+            if key not in actual or key not in expected:
+                differences.append(dict(field=field, saved=actual.get(key), expected=expected.get(key),
+                                        missing_in="saved" if key not in actual else "expected"))
+            else:
+                differences.extend(checkpoint_contract_differences(actual[key], expected[key], field))
+        return differences
+    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
+        if len(actual) != len(expected):
+            return [dict(field=prefix, saved=actual, expected=expected)]
+        return [diff for i, (left, right) in enumerate(zip(actual, expected))
+                for diff in checkpoint_contract_differences(left, right, f"{prefix}[{i}]")]
+    return [] if actual == expected else [dict(field=prefix or "checkpoint_metadata", saved=actual, expected=expected)]
+
+
+def load_pretrained(agent, path, expected, report_path=None):
     import torch
     if not Path(path).is_file():
         raise FileNotFoundError(f"Pretrained agent missing: {path}. Run scripts/pretrain_baselines.py first, "
                                 "or explicitly choose --training_mode scratch.")
     payload = torch.load(path, map_location="cpu", weights_only=True)
-    if payload.get("checkpoint_metadata") != expected:
-        raise ValueError(f"Incompatible agent checkpoint: {path}; retrain with the same model, "
-                         "operator IDs, encoder and state contract.")
+    saved = payload.get("checkpoint_metadata")
+    differences = checkpoint_contract_differences(saved, expected)
+    if differences:
+        import json
+        report = dict(checkpoint=str(path), compatible=False, differences=differences,
+                      saved=saved, expected=expected)
+        if report_path:
+            destination = Path(report_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        details = "; ".join(f"{d['field']}: saved={str(d['saved'])[:160]!r}, "
+                            f"expected={str(d['expected'])[:160]!r}" for d in differences[:12])
+        hint = ("Encoder path differs: verify checkpoint identity before relocating metadata. "
+                if any(d['field'] == 'encoder.path' for d in differences) else "")
+        raise ValueError(f"Incompatible agent checkpoint: {path}; {details}. " + hint +
+                         "Changed operator IDs/actions/state/reward/search semantics require matching "
+                         "pretraining; do not bypass this check." +
+                         (f" Full report: {report_path}" if report_path else ""))
     agent.load(path)
     agent.checkpoint_metadata = expected
     return payload.get("provenance", {})

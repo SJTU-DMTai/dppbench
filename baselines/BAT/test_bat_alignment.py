@@ -16,6 +16,8 @@ from baselines.BAT.action import (
     _pipeline_from_response,
     _observation_text,
     _pipeline_key,
+    _score_steps_structurally,
+    candidate_column_error,
     TransformationAction,
     TransformationRevisionAction,
     evaluate_downstream_feedback,
@@ -48,6 +50,19 @@ def _ctx() -> DataContext:
             )
         },
     )
+
+
+class RenameCollisionData:
+    def __init__(self, frame):
+        self.train_df = frame
+        self.auxiliary_dfs = {}
+        self.col_types = {}
+        self.model_cfg = {}
+
+    def run_pre_process(self, path):
+        from dppbench.operators.integration.rename_column import RenameColumn
+
+        self.train_df = RenameColumn({"x": "existing"}).transform(self.train_df)
 
 
 class BATAlignmentTest(unittest.TestCase):
@@ -129,29 +144,23 @@ class BATAlignmentTest(unittest.TestCase):
 
     def test_collision_is_a_failed_candidate_available_to_revision(self):
         import pandas as pd
-        from baselines.DeepPrep.test_sandbox_transactions import TransactionData
         with tempfile.TemporaryDirectory() as folder:
             sandbox = Sandbox.__new__(Sandbox)
-            sandbox.data = TransactionData()
-            sandbox.data.train_df["existing"] = [5, 6]
+            sandbox.data = RenameCollisionData(pd.DataFrame(
+                {"x": [1, 2], "target": [3, 4], "existing": [5, 6]}))
             original = sandbox.data.train_df.copy()
             sandbox.task_type = "tabular"
             sandbox.seed = 42
             sandbox._tmpdir = folder
             sandbox._ctx = _ctx()
             sandbox._initial_snapshot = sandbox.snapshot()
-            # Execute the real renaming operation while retaining BAT's full candidate contract.
-            def execute(data, path):
-                from dppbench.operators.integration.rename_column import RenameColumn
-                data.train_df = RenameColumn({"x": "existing"}).transform(data.train_df)
             llm = Mock()
             llm.chat.return_value = json.dumps({"pipeline": [
                 {"op": "HandleMV", "params": {}}, {"op": "LabelEncode", "params": {}},
                 {"op": "RenameColumn", "params": {"rename_map": {"x": "existing"}}}]})
             action = ActionContext(llm, _ctx(), sandbox, random.Random(1), n_action_samples=1)
-            with patch.object(TransactionData, "run_pre_process", execute):
-                child = TransformationAction().create_children_nodes(
-                    MCTSNode(MCTSNodeType.IDENTIFY_COLUMN_FUNCTIONS), action)[0]
+            child = TransformationAction().create_children_nodes(
+                MCTSNode(MCTSNodeType.IDENTIFY_COLUMN_FUNCTIONS), action)[0]
             self.assertIn("duplicate columns", child.exec_error)
             pd.testing.assert_frame_equal(sandbox.data.train_df, original)
             self.assertIn(TransformationRevisionAction, get_valid_action_space_for_node(child))

@@ -1,84 +1,43 @@
-
-#!/usr/bin/env bash
+  #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/../.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-# 加载公共配置
-source scripts/exps/common.sh
+DATA_DIR="${DATA_DIR:-/mnt/sdb/dengjiale/dppbench/data}"
+QWEN3="${QWEN3:-/mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-/mnt/sdb/jiaqinyi/dppbench/output/exps1_12_9}"
+LOG_ROOT="${LOG_ROOT:-logs/exp1_12_9_llmautodp}"
+PYTHON="${PYTHON:-python}"
 
-# 实验配置
-SEED_LIST="42 43 44"
-GPU_ID=1
+export DPPBENCH_YELP_SIDE_TABLE_SCOPE=full
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export DPPBENCH_SEARCH_SNAPSHOT_DIR=/mnt/sdb/jiaqinyi/dppbench/tmp/search_snapshots
 
-TASK_LIST=(
-  berka
-  bike_sharing
-  citibike_jc_hourly
-  default_credit
-  fraud_detection
-  home_credit
-  nyc_taxi_hourly
-  polish_bankruptcy
-  movielens
-  elliptic_bitcoin
-  beijing_air_quality
-  amazon_beauty
-  kuairec
+command=(
+  "$PYTHON" -u scripts/exps/run_llm_all_tasks.py
+  --methods LLM-AutoDP-Adapted
+  --llm-quantization fp8
+  --gpus 0
+  --seeds 42 43 44
+  --data_dir "$DATA_DIR"
+  --qwen3_model_path "$QWEN3"
+  --max_pipeline_len 10
+  --max_evaluations 1000
+  --max_llm_calls 100
+  --task_memory_mb yelp=229376 
+  --small_n 3000
+  --append
+  --output_dir "$OUTPUT_ROOT/exp1_1_cost_effectiveness"
+  --log_dir "$LOG_ROOT"
+  "$@"
 )
 
-BASELINES=(
-  DAGPipe
-)
-
-HARD_MEMORY_GIB=85
-
-FAILED=()
-
-for seed in $SEED_LIST; do
-
-  # 日志目录随 seed 自动变化
-  LOG_DIR="logs/DAGPipe/seed${seed}"
-  mkdir -p "$LOG_DIR"
-
-  for task in "${TASK_LIST[@]}"; do
-    for baseline in "${BASELINES[@]}"; do
-
-      # 每个实验单独保存日志
-      LOG="${LOG_DIR}/${task}_${baseline}_seed${seed}.log"
-
-      echo "=================================================="
-      echo "[START] task=$task baseline=$baseline seed=$seed"
-      echo "[LOG] $LOG"
-      echo "[TIME] $(date)"
-
-      # 每次执行都会启动新的 Python 进程
-      if GPU_ID="$GPU_ID" \
-          TASKS="$task" \
-          SEEDS="$seed" \
-          BASELINES="$baseline" \
-          DPPBENCH_YELP_SIDE_TABLE_SCOPE="full" \
-          python scripts/run_memory_limited.py \
-            --memory-gib "$HARD_MEMORY_GIB" -- \
-            bash scripts/exps/01_exp1_1_cost_effectiveness.sh \
-            > "$LOG" 2>&1
-      then
-        echo "[SUCCESS] task=$task baseline=$baseline seed=$seed"
-      else
-        code=$?
-        echo "[FAILED] task=$task baseline=$baseline seed=$seed exit=$code"
-        FAILED+=("$task $baseline seed=$seed exit=$code")
-      fi
-
-    done
-  done
+for arg in "$@"; do
+  if [[ "$arg" == --dry_run ]]; then
+    exec "${command[@]}"
+  fi
 done
 
-echo "=================================================="
-echo "[ALL DONE] $(date)"
-echo "[FAILED COUNT] ${#FAILED[@]}"
-
-if ((${#FAILED[@]} > 0)); then
-  printf '[FAILED] %s\n' "${FAILED[@]}"
-  exit 1
-fi
+"$PYTHON" -c 'from xgrammar.contrib.hf import LogitsProcessor'
+mkdir -p "$LOG_ROOT"
+"${command[@]}" 2>&1 | tee -a "$LOG_ROOT/launcher_llmautodp.log"

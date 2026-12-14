@@ -78,7 +78,7 @@ class FailureRecoveryTest(unittest.TestCase):
         first = 'HandleMV(cols=None)'
         chain = first + ' --> LabelEncode(cols=None)'
         llm.chat.side_effect = [first + ' </execute>', first + ' </execute>',
-                                chain + ' </execute>', '<answer>' + chain + '</answer>']
+                                chain + ' </execute>', '<plan>Finish with the materialized path.</plan>\n<answer>' + chain + '</answer>']
         result = TreeAgent(llm, sandbox, context(), max_explore_turn=4, verbose=False).run()
         self.assertTrue(result.success)
         self.assertEqual(result.pipeline.op_names(), ['HandleMV', 'LabelEncode'])

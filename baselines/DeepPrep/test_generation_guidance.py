@@ -134,17 +134,35 @@ class GenerationGuidanceTest(unittest.TestCase):
         messages = agent._initial_messages("root observation")
         self.assertNotIn("conditional_contract:", messages[1]["content"])
         self.assertNotIn("Put reasoning and any quoted/example paths", messages[0]["content"])
+        self.assertIn("For a new proposal, start with one brief <plan>", messages[0]["content"])
+        self.assertIn("A plan before a final answer is optional.", messages[0]["content"])
+        self.assertIn("observations or errors in\n<execute>...</execute>", messages[0]["content"])
+        self.assertIn("HandleMV(method='median', action='impute') --> LabelEncode(cols=None) </execute>",
+                      messages[0]["content"])
         self.assertTrue(agent.strict_response_parse)
 
-    def test_exact_scored_answer_remains_explicit_opt_in(self):
+    def test_action_protocol_prompt_allows_tagged_reasoning(self):
+        agent = TreeAgent(object(), object(), _ctx(), verbose=False, action_protocol=True)
+        system = agent._initial_messages("root observation")[0]["content"]
+        self.assertIn("<plan>...</plan>", system)
+        self.assertNotIn("Do not emit <plan>", system)
+        self.assertIn("</execute>", system)
+        self.assertIn("<expand>HandleMV(method='median', action='impute') --> LabelEncode(cols=None)</expand>",
+                      system)
+        self.assertIn("End your response immediately after the action.", system)
+
+    def test_tagged_prompt_encourages_comparison_after_first_score(self):
         agent, evaluator = feedback_tests.FeedbackContractTest().agent(
             [feedback_tests.SEQUENCE + " </execute>"], [.6])
         agent.action_protocol = True
         agent.max_explore_turn = 1
         run = agent.run()
         feedback = next(t["content"] for t in run.transcript if t["role"] == "environment")
-        best = next(r["path"] for r in agent.candidate_scores.values() if r["fitness"] is not None)
-        self.assertIn("<answer>" + best + "</answer>", feedback)
+        best = next(r["effective_path"] for r in agent.candidate_scores.values() if r["fitness"] is not None)
+        self.assertIn(f"auc=0.6 (best so far): {best}", feedback)
+        self.assertIn('item_df="$item_df"', best)
+        self.assertIn("evaluate a distinct alternative before answering", feedback)
+        self.assertNotIn("To finish, copy", feedback)
         self.assertEqual(agent.repeated_feedback_resets, 0)
         self.assertEqual(evaluator.evaluate_for_agent.call_count, 1)
 
@@ -157,6 +175,9 @@ class GenerationGuidanceTest(unittest.TestCase):
         client = DeepPrep._build_llm(settings)
         self.assertFalse(client.cfg.action_stopping)
         settings.action_protocol = True
+        self.assertFalse(DeepPrep._build_llm(settings).cfg.action_stopping)
+        settings.action_protocol = False
+        settings.action_stopping = True
         self.assertTrue(DeepPrep._build_llm(settings).cfg.action_stopping)
 
     def test_default_agent_keeps_quote_safety_independent_of_action_bundle(self):

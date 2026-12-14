@@ -124,6 +124,24 @@ def candidate_configs(model_name):
             ]
         ])
 
+    if model_name == "TabNet":
+        return _model_params([
+            {"lr": lr, "n_d": width, "n_a": width, "n_steps": steps,
+             "gamma": gamma, "lambda_sparse": sparse,
+             "weight_decay": decay, "batch_size": batch}
+            for lr, width, steps, gamma, sparse, decay, batch in [
+                (.0003, 8, 3, 1.3, .001, 0., 256),
+                (.0003, 16, 4, 1.5, .0001, 1e-5, 512),
+                (.0003, 32, 5, 1.8, .01, 1e-4, 1024),
+                (.001, 8, 4, 1.5, .0001, 1e-5, 512),
+                (.001, 16, 3, 1.3, .001, 0., 256),
+                (.001, 32, 5, 1.8, .01, 1e-4, 1024),
+                (.003, 8, 5, 1.8, .01, 1e-4, 1024),
+                (.003, 16, 4, 1.5, .001, 1e-5, 256),
+                (.003, 32, 3, 1.3, .0001, 0., 512),
+            ]
+        ])
+
     if model_name == "MLP":
         return _model_params([
             {"lr": lr, "hidden_units": hidden, "dropout": dropout,

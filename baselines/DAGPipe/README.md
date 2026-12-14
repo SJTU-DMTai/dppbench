@@ -305,21 +305,19 @@ Run all regression tests, including real downstream recovery on synthetic data:
 python -m pytest baselines/DAGPipe -q
 ```
 
-## DiffPrep proxy architectures (2026-11-09)
+## MLP search surrogate
 
-New searches reuse `baselines.DiffPrep.surrogate.TabularSurrogate` (linear
-classification/regression) and `RecSurrogate` (user/item embeddings plus MLP).
-Graphs reuse the same `GNNModel(model_type="sage", num_layers=2, dropout=0)`
-architecture as DiffPrep's graph adapter. `surrogate_hidden_dim: 32` and
-`rec_emb_dim: 16` match DiffPrep defaults. `hidden` no longer controls the proxy.
+All tasks use the original feature MLP for pipeline search, with architecture
+Linear(input_features, hidden) -> ReLU -> Linear(hidden, outputs).
+The configuration key `hidden` defaults to 64. Classification, recommendation
+and graph node tasks use class logits and cross-entropy. Regression uses a
+single output and mean squared error on standardized targets.
 
-Only proxy architectures/loss interfaces change. DAGPipe keeps its float64
-operators, joint Adam, search budgets, train-only reference fitting and final
-pipeline evaluation. This is not DiffPrep bilevel training or identical input
-normalization. Graphs use a full legal context forward per update (and one update
-per epoch), with sampled train/val labels only; `batch_size` does not partition
-message passing. Unknown/future labels never enter the loss. Graph context and
-activation memory can be larger than the supervised small-N tensor memory plan.
+Graph search uses node attributes in minibatches. Recommendation search uses
+encoded feature rows. The search MLP and differentiable operators are jointly
+optimized with Adam. Check `surrogate` in the saved pipeline and search log for
+`feature_mlp` or `node_attribute_mlp`.
 
-Check `surrogate` in the checkpoint and `DAGPipe_search.json`. Old pipelines
-replay unchanged; retrain to obtain results for the new proxy.
+Final downstream evaluation and final HPO use the task-selected model through
+the existing evaluator. New MLP-search results require running pipeline search
+again.

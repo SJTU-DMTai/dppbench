@@ -32,3 +32,18 @@ def convert_datetime_features(X, datetime_cols=None):
         out[col] = numeric
 
     return out, datetime_cols
+
+
+def sequence_features(frame, datetime_cols=None):
+    """Apply the same numeric input conversion to every forecast split."""
+    if datetime_cols is None:
+        datetime_cols = [
+            col for col in frame
+            if pd.api.types.is_datetime64_any_dtype(frame[col])
+            or (pd.api.types.is_object_dtype(frame[col])
+                and pd.api.types.infer_dtype(frame[col], skipna=True) in {"datetime", "datetime64"})
+        ]
+    numeric, datetime_cols = convert_datetime_features(frame, datetime_cols)
+    for col in numeric.columns.difference(datetime_cols, sort=False):
+        numeric[col] = pd.to_numeric(numeric[col], errors="coerce")
+    return numeric.astype(np.float64).fillna(0.0), datetime_cols

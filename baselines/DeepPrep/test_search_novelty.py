@@ -31,7 +31,11 @@ class SearchNoveltyTest(unittest.TestCase):
         ctx.tables['main'] = TableContext('main', 'primary', dtypes={'x': 'float64', 'y': 'int64'})
         evaluator = Mock(metric_key='auc')
         evaluator.evaluate_for_agent.return_value = (0.7, {'audit_blob': 'x' * 10000}, None)
-        return TreeAgent(Mock(), Mock(), ctx, downstream_evaluator=evaluator), evaluator
+        sandbox = Mock()
+        sandbox.restore.return_value = SimpleNamespace(text="root observation")
+        agent = TreeAgent(Mock(), sandbox, ctx, downstream_evaluator=evaluator)
+        agent.tree.add_root(b"root", "root observation")
+        return agent, evaluator
 
     def pipeline(self, op_id='o1', source='s0', method='median'):
         return Pipeline([PipelineStep('HandleMV', params={'method': method}, id=op_id, prev=[source])],
@@ -63,6 +67,19 @@ class SearchNoveltyTest(unittest.TestCase):
         agent._downstream_feedback(different)
         self.assertEqual(evaluator.evaluate_for_agent.call_count, 2)
         self.assertEqual(agent._duplicate_streak, 0)
+
+    def test_repetition_ablation_suggests_one_unscored_parameter_change(self):
+        agent, evaluator = self.agent()
+        agent.repetition_recovery = True
+        node = SimpleNamespace(node_id='a', accumulated_steps=self.pipeline().steps)
+        agent._pipeline_for_node = Mock(return_value=self.pipeline())
+        agent._downstream_feedback(node)
+        self.assertNotIn('Possible one-parameter revisions', agent._downstream_feedback(node))
+        feedback = agent._downstream_feedback(node)
+        self.assertIn('HandleMV(method="mean")', feedback)
+        self.assertIn('HandleMV(method="mean")', agent._compact_feedback)
+        self.assertEqual(evaluator.evaluate_for_agent.call_count, 1)
+        self.assertEqual(agent.tree.cursor_id, agent.tree.root_id)
 
 
 if __name__ == '__main__':

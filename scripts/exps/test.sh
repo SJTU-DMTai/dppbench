@@ -6,30 +6,18 @@ cd "$(dirname "$0")/../.."
 
 # 加载公共配置
 source scripts/exps/common.sh
+export DPPBENCH_SEARCH_SNAPSHOT_DIR=/mnt/sdb/jiaqinyi/dppbench/tmp/search_snapshots
 
 # 实验配置
-SEED_LIST="44"
-GPU_ID=2
+SEED_LIST="42"
+GPU_ID=1
 
 TASK_LIST=(
-  amazon_beauty
-  kuairec
-  movielens
-  elliptic_bitcoin
-  beijing_air_quality
-  berka
-  bike_sharing
-  citibike_jc_hourly
-  default_credit
-  fraud_detection
-  home_credit
-  nyc_taxi_hourly
-  polish_bankruptcy
+ amazon_beauty
+ yelp
 )
 
 BASELINES=(
-  DeepPrep
-  LLMAutoDP
   BAT
 )
 
@@ -40,7 +28,7 @@ FAILED=()
 for seed in $SEED_LIST; do
 
   # 日志目录随 seed 自动变化
-  LOG_DIR="logs/exp1_11_17_llm/seed${seed}"
+  LOG_DIR="logs/exp1_12_1_llm/seed${seed}"
   mkdir -p "$LOG_DIR"
 
   for task in "${TASK_LIST[@]}"; do

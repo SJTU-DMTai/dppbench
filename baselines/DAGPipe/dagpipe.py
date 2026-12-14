@@ -20,7 +20,6 @@ from .evaluator import training_splits
 from .pipeline import DAGPipePipeline
 from .tabular_adapter import tabular_adapter, augment_splits
 from .runtime import make_model, check_resources, reference_forward
-from .surrogate import make_surrogate, rec_ids, graph_context
 from .protocol import REFERENCE_ROWS, CANDIDATES, fit_input_encoder, validate_raw_features, allocate_layers, cover_reference, fit_tables, row_folds
 from .task_adapter import rec_adapter, rec_splits, fit_rec_schema, graph_splits
 from .performance import (clip_gradients, legacy_clip_gradients, TrainingData, ProfileWindow,
@@ -168,11 +167,6 @@ class DAGPipe:
                 n_outputs = len(classes)
                 if not pd.api.types.is_numeric_dtype(fit_labels):
                     fit_labels = fit_labels.map(mapping)
-            proxy_context = None
-            if task_type == 'graph':
-                proxy_context = graph_context(data, splits, columns, encoder)
-            elif task_type == 'rec':
-                proxy_context = {'train': rec_ids(train, adapter), 'val': rec_ids(val, adapter)}
             if not torch.isfinite(y_train).all() or not torch.isfinite(y_val).all():
                 raise ValueError('DAGPipe encountered non-finite train/validation labels')
         finally:
@@ -219,13 +213,8 @@ class DAGPipe:
         model = make_model(layers, len(columns), self.device, self.dtype, specs=encoder.state,
                            category_state=category_state, scale_protocol='public_v1',
                            operator_space=operator_space)
-        predictor, surrogate_name = make_surrogate(
-            task_type, len(columns), n_outputs, regression, self.cfg, adapter, self.device, self.dtype)
-        if task_type == 'graph':
-            proxy_context = {key: value.to(device=self.device, dtype=self.dtype if key == 'features' else value.dtype)
-                             if isinstance(value, torch.Tensor) else value
-                             for key, value in proxy_context.items()}
-        print(f'[DAGPipe] surrogate={surrogate_name}')
+        predictor = nn.Sequential(nn.Linear(len(columns), int(self.cfg['hidden'])), nn.ReLU(),
+                                  nn.Linear(int(self.cfg['hidden']), n_outputs)).to(device=self.device, dtype=self.dtype)
         optimizer = torch.optim.Adam(list(model.parameters())+list(predictor.parameters()),
                                      lr=float(self.cfg['learning_rate']))
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer)
@@ -255,26 +244,7 @@ class DAGPipe:
         from baselines.common.search_cost import measured_call, record_work
 
         def task_loss(z, y):
-            if task_type in ('rec', 'graph'):
-                return nn.functional.binary_cross_entropy_with_logits(z.reshape(-1), y.to(self.dtype))
             return nn.functional.mse_loss(z.squeeze(-1), y) if regression else nn.functional.cross_entropy(z, y)
-
-        def proxy_logits(x, idx, validation):
-            part = 'val' if validation else 'train'
-            if task_type == 'graph':
-                # Full context participates in messages; only selected labels enter loss.
-                transformed = reference_forward(model, proxy_context['features'], reference)
-                logits = predictor(transformed, proxy_context).reshape(-1)
-                return logits[proxy_context[part][idx.to(self.device) if isinstance(idx, torch.Tensor) else idx]]
-            transformed = reference_forward(model, x, reference)
-            if task_type == 'rec':
-                cpu_idx = idx.cpu() if isinstance(idx, torch.Tensor) else idx
-                users, items = (values[cpu_idx].to(self.device) for values in proxy_context[part])
-                return predictor(users, items, transformed)
-            return predictor(transformed)
-
-        def forwarded_rows(query_rows):
-            return (proxy_context['num_nodes'] if task_type == 'graph' else query_rows) + len(reference)
 
         batch_size = int(self.cfg['batch_size'])
         profiler = ProfileWindow(self.cfg.get('profile_steps', 0), self.device, self.output_dir)
@@ -305,7 +275,7 @@ class DAGPipe:
                 model.train(); predictor.train()
                 perm = training_data.indices(torch.randperm(len(x_train), generator=generator))
                 total_train = torch.zeros((), dtype=torch.float64, device=self.device)
-                for idx in ([perm] if task_type == 'graph' else perm.split(batch_size)):
+                for idx in perm.split(batch_size):
                     measurements.enabled = bool(self.diagnostic_steps or profiler.profiler is not None)
                     with measurements.scope('resource_check'):
                         resources()
@@ -313,9 +283,9 @@ class DAGPipe:
                         x, y = training_data.batch(False, idx)
                     with measurements.scope('forward'):
                         loss = measured_call('proxy_train.joint', lambda:
-                            task_loss(proxy_logits(x, idx, False), y))
+                            task_loss(predictor(reference_forward(model, x, reference)), y))
                         record_work('proxy_work.train', supervised_rows=len(y),
-                                    forwarded_rows=forwarded_rows(len(y)))
+                                    forwarded_rows=len(y) + len(reference))
                         sparse = torch.triu(torch.sigmoid(model.layer_adj_logits), diagonal=1).sum()
                         sparse = sparse + sum(torch.triu(torch.sigmoid(a), diagonal=1).sum() for a in model.intra_adj_logits)
                         loss = loss + float(self.cfg['lambda_sparse'])*sparse
@@ -356,14 +326,13 @@ class DAGPipe:
                 total_val = torch.zeros((), dtype=torch.float64, device=self.device)
                 val_finite = torch.ones((), dtype=torch.bool, device=self.device)
                 with torch.no_grad():
-                    for start in range(0, len(x_val), len(x_val) if task_type == 'graph' else batch_size):
+                    for start in range(0, len(x_val), batch_size):
                         resources()
-                        val_idx = slice(start, start + (len(x_val) if task_type == 'graph' else batch_size))
-                        x, y = training_data.batch(True, val_idx)
+                        x, y = training_data.batch(True, slice(start, start+batch_size))
                         loss = measured_call('proxy_val.selection', lambda:
-                            task_loss(proxy_logits(x, val_idx, True), y))
+                            task_loss(predictor(reference_forward(model, x, reference)), y))
                         record_work('proxy_work.val', supervised_rows=len(y),
-                                    forwarded_rows=forwarded_rows(len(y)))
+                                    forwarded_rows=len(y) + len(reference))
                         if self.legacy_sync and not torch.isfinite(loss):
                             raise RuntimeError('DAGPipe non-finite validation loss')
                         val_finite &= torch.isfinite(loss)
@@ -426,7 +395,7 @@ class DAGPipe:
             'operator_space': operator_space,
             'fit_protocol': 'seeded_training_sample_16',
             'training_rows': len(x_train),
-            'surrogate': surrogate_name,
+            'surrogate': 'node_attribute_mlp' if task_type == 'graph' else 'feature_mlp',
             'search_small_n': self.small_n,
             'search_partition': search_partition,
             'max_pipeline_len': limit,
@@ -451,8 +420,7 @@ class DAGPipe:
         log = {'variant': payload['variant'], 'config': self.cfg, 'seed': self.seed,
                'task_type': task_type, 'small_n': self.small_n,
                'search_partition': search_partition,
-               'surrogate': surrogate_name,
-               'proxy_graph_nodes': proxy_context['num_nodes'] if task_type == 'graph' else None,
+               'surrogate': 'node_attribute_mlp' if task_type == 'graph' else 'feature_mlp',
                'n_train': len(x_train), 'n_val': len(x_val), 'n_features': len(columns),
                'epochs_completed': len(history), 'architecture_steps': updates,
                'n_unique_evaluations': 0, 'best_epoch': best_epoch,

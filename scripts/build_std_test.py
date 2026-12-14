@@ -47,6 +47,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # ---------------------------------------------------------------------------
 TASK_REGISTRY = {
     # --- tabular binary classification ---------------------------------
+    "adult": ("dppbench.tasks.adult.adult_data.AdultData", "binary"),
+    "adult_paper": ("dppbench.tasks.adult_paper.adult_paper_data.AdultPaperData", "binary"),
+    "german_credit_paper": (
+        "dppbench.tasks.german_credit_paper.german_credit_paper_data.GermanCreditPaperData", "binary",
+    ),
     "berka": ("dppbench.tasks.berka.berka_data.BerkaData", "binary"),
     "default_credit": (
         "dppbench.tasks.default_credit.default_credit_data.DefaultCreditData",
@@ -99,6 +104,8 @@ TASK_REGISTRY = {
     "yelp": ("dppbench.tasks.yelp.yelp_data.YelpData", "rec"),
     "tenrec": ("dppbench.tasks.tenrec.tenrec_data.TenrecData", "rec"),
 }
+
+PAPER_SPLIT_TASKS = {"adult_paper", "german_credit_paper"}
 
 STD_TEST_SEED = 42
 STD_TEST_FRAC = 0.20
@@ -191,7 +198,7 @@ def _save_meta(out_dir, meta):
 # ---------------------------------------------------------------------------
 # Tabular binary classification
 # ---------------------------------------------------------------------------
-def build_binary(task_name, data, out_dir, dry_run):
+def build_binary(task_name, data, out_dir, dry_run, *, predefined=False):
     from sklearn.model_selection import train_test_split
 
     df = data.train_df
@@ -199,26 +206,33 @@ def build_binary(task_name, data, out_dir, dry_run):
     if target not in df.columns:
         raise ValueError(f"{task_name}: target_col '{target}' not in train_df")
 
-    y = df[target]
-    train_idx, std_idx = train_test_split(
-        np.arange(len(df)),
-        test_size=STD_TEST_FRAC,
-        random_state=STD_TEST_SEED,
-        stratify=y,
-    )
-    train_frozen = df.iloc[train_idx].reset_index(drop=True)
-    std_test = df.iloc[std_idx].reset_index(drop=True)
+    if predefined:
+        std_test = data.test_df
+        if std_test is None or std_test.empty or list(std_test.columns) != list(df.columns):
+            raise ValueError(f"{task_name}: expected a nonempty predefined test split with the training schema")
+        train_frozen = df
+        split_meta = {"split_method": "predefined_holdout"}
+    else:
+        train_idx, std_idx = train_test_split(
+            np.arange(len(df)), test_size=STD_TEST_FRAC,
+            random_state=STD_TEST_SEED, stratify=df[target],
+        )
+        train_frozen = df.iloc[train_idx].reset_index(drop=True)
+        std_test = df.iloc[std_idx].reset_index(drop=True)
+        split_meta = {
+            "split_method": "stratified_holdout",
+            "seed": STD_TEST_SEED,
+            "test_size": STD_TEST_FRAC,
+        }
 
     meta = {
         "task": task_name,
         "kind": "binary",
-        "split_method": "stratified_holdout",
-        "seed": STD_TEST_SEED,
-        "test_size": STD_TEST_FRAC,
+        **split_meta,
         "train_frozen_rows": len(train_frozen),
         "std_test_rows": len(std_test),
         "target_col": target,
-        "positive_ratio_train": float(y.iloc[train_idx].mean()),
+        "positive_ratio_train": float(train_frozen[target].mean()),
         "positive_ratio_std_test": float(std_test[target].mean()),
     }
     if dry_run:
@@ -567,6 +581,8 @@ def _materialize_rec_negatives(negatives_raw, std_positives, interaction_frozen,
 # Driver
 # ---------------------------------------------------------------------------
 def run_for_task(task_name, dry_run, data_dir=None):
+    if task_name in PAPER_SPLIT_TASKS:
+        raise ValueError(f"Use scripts/run_adult_paper.py --dataset {task_name.removesuffix('_paper')} to prepare its seeded splits")
     if task_name not in TASK_REGISTRY:
         raise ValueError(
             f"Unknown task '{task_name}'. Available: {sorted(TASK_REGISTRY)}"
@@ -585,7 +601,8 @@ def run_for_task(task_name, dry_run, data_dir=None):
 
     out_dir = _std_test_dir(task_name, data_dir=data_dir)
     if kind == "binary":
-        meta = build_binary(task_name, data, out_dir, dry_run)
+        predefined = (cfg.get("std_test") or {}).get("split_method") == "predefined_holdout"
+        meta = build_binary(task_name, data, out_dir, dry_run, predefined=predefined)
     elif kind == "timeseries":
         meta = build_timeseries(task_name, data, out_dir, dry_run)
     elif kind == "graph":
@@ -659,7 +676,7 @@ def main():
     if args.data_names:
         names = [n.strip() for n in args.data_names.split(",") if n.strip()]
     else:
-        names = sorted(TASK_REGISTRY)
+        names = sorted(TASK_REGISTRY.keys() - PAPER_SPLIT_TASKS)
 
     summary = {}
     for name in names:

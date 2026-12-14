@@ -34,8 +34,15 @@ def parse_args():
                    help='With --retry_from, also run tasks without a completed task_end; skip successful tasks')
     p.add_argument("--data_dir", type=Path, default=ROOT / "dppbench/tasks")
     p.add_argument("--output_dir", type=Path, default=ROOT / "outputs" / datetime.now().strftime("llm_all_tasks_%Y%m%d_%H%M%S"))
+    p.add_argument("--append", action="store_true",
+                   help="Add missing tasks to an existing output directory without replacing prior files")
+    p.add_argument("--log_dir", type=Path,
+                   help="Write task logs under seed<seed>/<task>_<method>_seed<seed>.log")
     p.add_argument("--qwen3_model_path", type=Path, default=ROOT / "ckpts/Qwen3-8B")
-    p.add_argument("--deepprep_model_path", type=Path, default=ROOT / "ckpts/DeepPrep-Qwen3-8B")
+    p.add_argument("--llm-quantization", choices=("none", "fp8"), default="none",
+                   help="Local LLM weight quantization (default: none); fp8 requires compatible CUDA and torchao")
+    p.add_argument("--deepprep_model_path", type=Path, default=Path("/mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B"),
+                   help="Local checkpoint for DeepPrep (Qwen3-8B by default).")
     p.add_argument("--pretrained_dir", type=Path, default=ROOT / "ckpts/pretrained/seed42_v3_retry_20261029_211708")
     p.add_argument("--flow_pretrained_dir", type=Path, default=ROOT / "ckpts/pretrained/seed42_v3_20261026_213243")
     p.add_argument("--training_mode", choices=("finetune", "pretrained", "scratch"), default="finetune")
@@ -61,11 +68,25 @@ def parse_args():
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--heartbeat_seconds", type=int, default=60, help="Process and output-log heartbeat interval")
     p.add_argument("--dry_run", action="store_true", help="Print all commands without writing files or launching experiments")
-    return p.parse_args()
+    args = p.parse_args()
+    return args
 
 
 def memory_limit(args, method, task):
     return args.method_task_memory_mb.get(f'{method}:{task}', args.task_memory_mb.get(task, args.max_memory_mb))
+
+
+def task_log_path(args, folder, method, task, seed):
+    if args.log_dir is None:
+        return folder / "launch.log"
+    return args.log_dir / f"seed{seed}" / f"{task}_{method}_seed{seed}.log"
+
+
+def task_output_exists(args, method, seed, task):
+    folder = args.output_dir / f"seed_{seed}" / method / task
+    return (os.path.lexists(folder)
+            or os.path.lexists(task_log_path(args, folder, method, task, seed))
+            or any(folder.parent.glob(f"{task}_*")))
 
 
 def failure_kind(error):
@@ -123,7 +144,8 @@ def command_for(args, method, task, seed, gpu):
             value = args.policy_max_evaluations
         command += ["--" + name, str(value)]
     if method in METHODS[:3]:
-        command += ["--small_n", str(args.small_n), "--fast_train" if args.fast_train else "--no-fast_train"]
+        command += ["--small_n", str(3000 if args.small_n is None else args.small_n),
+                    "--fast_train" if args.fast_train else "--no-fast_train"]
         source = args.flow_pretrained_dir if method == "FlowPipe" else args.pretrained_dir
         command += ["--training_mode", args.training_mode, "--pretrained_dir", str(source)]
         for name in ("finetune_frames", "finetune_epochs"):
@@ -131,6 +153,8 @@ def command_for(args, method, task, seed, gpu):
                 command += ["--" + name, str(getattr(args, name))]
     elif method == "LLM-AutoDP-Adapted":
         command += ["--llmautodp_model_path", str(args.qwen3_model_path)]
+        if args.small_n is not None:
+            command += ["--small_n", str(args.small_n)]
     if method in ('BAT', 'DeepPrep', 'LLM-AutoDP-Adapted'):
         command += ['--shared_repair' if args.shared_repair else '--no-shared_repair']
     return folder, command
@@ -168,7 +192,7 @@ def main():
            args.max_memory_mb, args.max_gpu_memory_mb, args.policy_max_evaluations,
            args.high_memory_concurrency) <= 0:
         raise ValueError("Budgets and threads must be positive")
-    if args.small_n < 0:
+    if args.small_n is not None and args.small_n < 0:
         raise ValueError("small_n must be nonnegative")
     if len(set(args.tasks)) != len(args.tasks):
         raise ValueError("Tasks must be unique")
@@ -191,7 +215,7 @@ def main():
         raise ValueError('--resume_incomplete requires --retry_from')
     completed = {}
     for source in args.retry_from:
-        for line in (source / "events.jsonl").read_text().splitlines():
+        for line in (source / "events.jsonl").read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             record = json.loads(line)
@@ -206,7 +230,14 @@ def main():
     if args.dry_run:
         assignment = dict(zip(methods, gpus))
         for method, seed, task in plan:
-            print(shlex.join(command_for(args, method, task, seed, assignment[method])[1]))
+            folder, command = command_for(args, method, task, seed, assignment[method])
+            line = shlex.join(command)
+            if args.llm_quantization == "fp8":
+                line = f"DPPBENCH_LLM_QUANTIZATION={args.llm_quantization} {line}"
+            if args.log_dir is not None:
+                path = task_log_path(args, folder, method, task, seed)
+                line += f" > {shlex.quote(str(path))} 2>&1"
+            print(line)
         return 0
     subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate_baseline.py"),
                     "--preflight_only", "--skip_build", "--data_dir", str(args.data_dir),
@@ -223,11 +254,11 @@ def main():
     if checkpoint_issues:
         raise FileNotFoundError('Pretrained agent missing for planned tasks: ' + json.dumps(checkpoint_issues))
     graph_issues = []
-    args.output_dir.mkdir(parents=True, exist_ok=False)
+    args.output_dir.mkdir(parents=True, exist_ok=args.append)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     config.update(retry_from=[str(path) for path in args.retry_from], methods=methods, tasks=args.tasks,
                   plan=plan, graph_preflight_issues=graph_issues, gpu_assignment=dict(zip(methods, gpus)),
-                  search_sampling="aligned small_n/fast_train/scoring cap for policy methods; other methods native; final_hpo enabled",
+                  search_sampling="policy methods default to small_n=3000; LLMAutoDP samples only when requested; final HPO uses full data",
                   evaluation_count_scope="cache-miss scoring attempts admitted by the search budget; failed attempts included; final HPO excluded",
                   source_pretrain_seed=42)
     config.update(code_commit=None, worktree_status=None)
@@ -239,19 +270,21 @@ def main():
     except (OSError, subprocess.SubprocessError) as exc:
         config["git_metadata_error"] = str(exc)
         print(f"WARNING: Git metadata unavailable; continuing experiments: {exc}", flush=True)
-    (args.output_dir / "experiment.json").write_text(json.dumps(config, indent=2))
+    if not args.append:
+        (args.output_dir / "experiment.json").write_text(json.dumps(config, indent=2))
     active = set()
     lock = threading.Lock()
     stopped = threading.Event()
     results = []
+    skipped = []
     event_lock = threading.RLock()
 
     def event(kind, folder=None, **details):
         payload = {"timestamp": datetime.now().astimezone().isoformat(), "event": kind, **details}
         line = json.dumps(payload, ensure_ascii=False)
         with event_lock:
-            with (args.output_dir / "events.jsonl").open("a") as stream:
-                stream.write(line + "\n")
+            with (args.output_dir / "events.jsonl").open("ab", buffering=0) as stream:
+                stream.write((line + "\n").encode("utf-8"))
             if folder is not None:
                 with (folder / "events.jsonl").open("a") as stream:
                     stream.write(line + "\n")
@@ -289,7 +322,7 @@ def main():
     def worker(method, gpu):
         env = os.environ.copy()
         env.pop("CUDA_VISIBLE_DEVICES", None)
-        env.update(PYTHONUNBUFFERED="1", DPPBENCH_LLM_QUANTIZATION="none")
+        env.update(PYTHONUNBUFFERED="1", DPPBENCH_LLM_QUANTIZATION=args.llm_quantization)
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             env[name] = str(args.threads)
         for seed in args.seeds:
@@ -299,14 +332,24 @@ def main():
                 if stopped.is_set():
                     return
                 folder, command = command_for(args, method, task, seed, gpu)
-                folder.mkdir(parents=True)
+                log_path = task_log_path(args, folder, method, task, seed)
+                try:
+                    folder.mkdir(parents=True)
+                except FileExistsError:
+                    if not args.append:
+                        raise
+                    with lock:
+                        skipped.append((method, seed, task))
+                    event("task_skipped", baseline=method, seed=seed, task=task,
+                          reason="Task output directory already exists")
+                    continue
                 (folder / "command.json").write_text(json.dumps(command, indent=2))
                 started = time.monotonic()
                 status = {"baseline": method, "seed": seed, "task": task, "gpu": gpu, "success": False,
                           "started_at": datetime.now().astimezone().isoformat()}
                 identity = {"baseline": method, "seed": seed, "task": task, "gpu": gpu}
                 event("task_start", folder, **identity, command=shlex.join(command),
-                      log=str(folder / "launch.log"), environment={k: env[k] for k in
+                      log=str(log_path), environment={k: env[k] for k in
                       ("PYTHONUNBUFFERED", "DPPBENCH_LLM_QUANTIZATION", "OMP_NUM_THREADS",
                        "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
                 (folder / "status.json").write_text(json.dumps({**status, "state": "starting"}, indent=2))
@@ -321,7 +364,8 @@ def main():
                         if not reserved:
                             return
                         event("memory_slot_acquired", folder, **identity)
-                    with (folder / "launch.log").open("w") as log:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with log_path.open("x") as log:
                         with lock:
                             if stopped.is_set():
                                 return
@@ -339,7 +383,7 @@ def main():
                                 except subprocess.TimeoutExpired:
                                     details = {"pid": process.pid, "elapsed_seconds": round(time.monotonic() - started, 1)}
                                     try:
-                                        stat = (folder / "launch.log").stat()
+                                        stat = log_path.stat()
                                         details.update(log_bytes=stat.st_size,
                                                        log_idle_seconds=round(time.time() - stat.st_mtime, 1))
                                         process_status = Path(f"/proc/{process.pid}/status").read_text()
@@ -354,7 +398,7 @@ def main():
                                 active.discard(process)
                     status["exit_code"] = code
                     if code:
-                        raise RuntimeError(f"Evaluator exited {code}; see {folder / 'launch.log'}")
+                        raise RuntimeError(f"Evaluator exited {code}; see {log_path}")
                     row, error = read_result(folder / "results.csv")
                     status["metrics"] = row
                     status["success"] = error is None
@@ -375,14 +419,15 @@ def main():
                 (folder / "status.json").write_text(json.dumps(status, indent=2))
                 with lock:
                     results.append(status)
-                    save_summary()
+                    if not args.append:
+                        save_summary()
                 print(f"{'PASS' if status['success'] else 'FAIL'} {method} seed={seed} task={task}", flush=True)
 
     with ThreadPoolExecutor(max_workers=len(methods)) as pool:
         futures = [pool.submit(worker, method, gpu) for method, gpu in zip(methods, gpus)]
         for future in as_completed(futures):
             future.result()
-    expected = len(plan)
+    expected = len(plan) - len(skipped)
     passed = sum(r["success"] for r in results)
     event("experiment_end", recorded=len(results), expected=expected, passed=passed,
           failed=len(results) - passed, stopped=stopped.is_set(), output=str(args.output_dir))

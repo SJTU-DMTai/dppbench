@@ -19,8 +19,54 @@ train:
 
 model_options:
   LightGBM: {}
-  LSTM:
+  TabNet:
     model_params:
+      task: regression
+      seed: 42
+      epochs: 10
+      batch_size: 512
+      lr: 0.001
+      weight_decay: 0.00001
+      n_d: 16
+      n_a: 16
+      n_steps: 3
+      gamma: 1.3
+      lambda_sparse: 0.001
+      virtual_batch_size: 128
+      device: cpu
+  MLP:
+    model_params:
+      task: regression
+      seed: 42
+      epochs: 10
+      batch_size: 512
+      lr: 0.001
+      weight_decay: 0.00001
+      hidden_units: [256, 128]
+      dropout: 0.1
+      device: cpu
+    train: &bike_sharing_tabular_train
+      val_ratio: 0.2
+      metrics: [rmse, mae, r2]
+      seed: 42
+  TabTransformer: &bike_sharing_tab_transformer
+    model_params:
+      task: regression
+      seed: 42
+      epochs: 10
+      batch_size: 512
+      lr: 0.001
+      weight_decay: 0.00001
+      d_model: 32
+      nhead: 4
+      num_layers: 2
+      dim_feedforward: 64
+      dropout: 0.1
+      device: cpu
+    train: *bike_sharing_tabular_train
+  FTTransformer: *bike_sharing_tab_transformer
+  LSTM:
+    model_params: &recurrent_params
       task: regression
       seed: 42
       seq_len: 24
@@ -35,6 +81,9 @@ model_options:
       val_ratio: 0.2
       metrics: [rmse, mae, r2]
       seed: 42
+  GRU:
+    model_params: *recurrent_params
+    train: *bike_sharing_ts_train
   Transformer:
     model_params:
       task: regression

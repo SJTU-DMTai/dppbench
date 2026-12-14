@@ -26,6 +26,7 @@ from .action import (
     ActionContext,
     BaseAction,
     _pipeline_key,
+    candidate_column_error,
     evaluate_downstream_feedback,
     get_valid_action_space_for_node,
 )
@@ -137,6 +138,12 @@ class MCTSSolver:
             self.sandbox.restore(initial)
             steps = list(node.final_pipeline_steps or node.latest_pipeline_steps())
             if steps:
+                column_error = candidate_column_error(steps, self.ctx)
+                if column_error:
+                    node.exec_error = column_error
+                    return node.node_type in (
+                        MCTSNodeType.TRANSFORMATION, MCTSNodeType.REVISED_TRANSFORMATION,
+                    )
                 res = self.sandbox.execute_chain(steps)
                 if not res.success:
                     node.exec_error = res.error or "node replay failed"

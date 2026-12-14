@@ -1,6 +1,6 @@
-# Use the released DeepPrep checkpoint directly.
+# Use the shared local Qwen3-8B checkpoint.
 llm_backend: local
-llm_model: /mnt/sdb/dengjiale/dppbench/llm_ckpt/DeepPrep-Qwen3-8B
+llm_model: /mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B
 # api_key (default: null): Loaded from project apikeys.json; keep null.
 api_key: null
 # base_url (default: null): Loaded from project apikeys.json; keep null.

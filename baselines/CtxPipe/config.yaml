@@ -1,6 +1,6 @@
 # Three training modes; missing pretrained weights are an explicit error.
 training_mode: finetune
-pretrained_dir: checkpoints/pretrained
+pretrained_dir: ckpts/pretrained/seed42_v3_retry_20261029_211708
 pretrained_checkpoint: null
 finetune_frames: 2000
 finetune_epochs: 2
@@ -8,9 +8,9 @@ finetune_eps_start: 0.2
 finetune_eps_end: 0.05
 # Upstream CtxPipe defaults, adapted only for four DPPBench categories.
 frames: 50000
-max_steps: 8
-small_n: 1500
-eval_full: true
+max_steps: 10
+small_n: 3000
+eval_full: false
 eps_start: 1.0
 eps_end: 0.2
 eps_decay: 2000
@@ -23,6 +23,11 @@ buffer_capacity: 5000
 illegal_penalty: -1.0
 failure_reward: -1.0
 seed: 42
+<<<<<<< HEAD
 fast_train: false
 gte_model_path: /mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B
+=======
+fast_train: true
+gte_model_path: ckpts/Qwen3-8B
+>>>>>>> 8df0c32 (Replace DeepPrep's LLM with qwen3-8B)
 context_cache_dir: /mnt/sdb/dengjiale/dppbench/outputs/CtxPipe/context_cache

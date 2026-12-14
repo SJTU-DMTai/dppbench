@@ -66,6 +66,8 @@ class LLMClient:
         repetition_penalty: float = 1.0,
         action_stopping: bool = False,
         diagnostics_dir=None,
+        capture_generation: bool = False,
+        api_max_retries: Optional[int] = None,
     ) -> None:
         if backend not in ("api", "local"):
             raise ValueError(f"Unknown LLM backend {backend!r}")
@@ -81,7 +83,7 @@ class LLMClient:
         if backend == "local" and not resolved_model:
             raise ValueError(
                 "backend='local' requires llm_model or DEEPPREP_MODEL to point "
-                "to the official DeepPrep checkpoint."
+                "to a local model checkpoint."
             )
         self.cfg = LLMConfig(
             backend=backend,
@@ -107,6 +109,10 @@ class LLMClient:
         self.diagnostics_path = Path(diagnostics_dir) / "llm_generations.jsonl" if diagnostics_dir else None
         self.generation_records = []
         self._generation = None
+        self._capture_generation = capture_generation
+        self.last_generation = None
+        self._api_max_retries = api_max_retries
+        self._grammar_compiler = None
 
     def _diagnostic(self, event, **values):
         if self.diagnostics_path is None:
@@ -136,10 +142,16 @@ class LLMClient:
         system: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        *,
+        response_grammar: Optional[str] = None,
     ) -> str:
         """Send a list of ``{"role", "content"}`` messages and return the
         assistant text. ``system`` is prepended to ``messages`` if provided.
         """
+        if response_grammar is not None and self.cfg.backend != "local":
+            raise ValueError("response_grammar requires the local Transformers backend")
+        if self._capture_generation:
+            self.last_generation = None
         budget = get_active_budget()
         if budget is not None:
             budget.consume_llm_call()
@@ -153,6 +165,9 @@ class LLMClient:
         try:
             if self.cfg.backend == "api":
                 answer = self._chat_api(messages, temperature=temperature, max_tokens=max_tokens)
+            elif response_grammar is not None:
+                answer = self._chat_local(messages, temperature=temperature, max_tokens=max_tokens,
+                                          response_grammar=response_grammar)
             else:
                 answer = self._chat_local(messages, temperature=temperature, max_tokens=max_tokens)
         except Exception as exc:
@@ -160,6 +175,8 @@ class LLMClient:
             raise
         finally:
             self._generation["total_seconds"] = time.perf_counter() - started
+            if self._capture_generation:
+                self.last_generation = dict(self._generation)
             self._diagnostic("generation_end", **self._generation)
             if self.diagnostics_path is not None:
                 self.generation_records.append(dict(self._generation))
@@ -184,6 +201,8 @@ class LLMClient:
         if self.cfg.base_url:
             kwargs["base_url"] = self.cfg.base_url
         kwargs["timeout"] = self.cfg.timeout
+        if self._api_max_retries is not None:
+            kwargs["max_retries"] = self._api_max_retries
         self._api_client = OpenAI(**kwargs)
 
     def _chat_api(self, messages: list[dict], temperature: Optional[float], max_tokens: Optional[int] = None) -> str:
@@ -251,7 +270,7 @@ class LLMClient:
         tok = AutoTokenizer.from_pretrained(self.cfg.model, trust_remote_code=True)
         if not getattr(tok, "chat_template", None):
             raise RuntimeError(
-                "The DeepPrep checkpoint tokenizer has no chat_template; "
+                "The local checkpoint tokenizer has no chat_template; "
                 "provide the official tokenizer files instead of a base model."
             )
         quantization = fp8_quantization_config(self.cfg.device_map)
@@ -270,7 +289,22 @@ class LLMClient:
         self._local_tokenizer = tok
         self._local_model = mdl
 
-    def _chat_local(self, messages: list[dict], temperature: Optional[float], max_tokens: Optional[int] = None) -> str:
+    def _grammar_logits_processor(self, grammar, eos_ids):
+        try:
+            import xgrammar
+            from xgrammar.contrib.hf import LogitsProcessor
+        except ImportError as exc:
+            raise RuntimeError("Constrained DAG generation requires a compatible xgrammar installation") from exc
+        if self._grammar_compiler is None:
+            info = xgrammar.TokenizerInfo.from_huggingface(
+                self._local_tokenizer, vocab_size=self._local_model.config.vocab_size,
+                stop_token_ids=eos_ids,
+            )
+            self._grammar_compiler = xgrammar.GrammarCompiler(info)
+        return LogitsProcessor(self._grammar_compiler.compile_grammar(grammar))
+
+    def _chat_local(self, messages: list[dict], temperature: Optional[float], max_tokens: Optional[int] = None,
+                    *, response_grammar: Optional[str] = None) -> str:
         started = time.perf_counter()
         try:
             self._ensure_local_model()
@@ -297,13 +331,16 @@ class LLMClient:
         self._diagnostic("prompt_ready", prompt_tokens=prompt_tokens)
         temp = self.cfg.temperature if temperature is None else float(temperature)
         eos_ids = [tok.eos_token_id] if tok.eos_token_id is not None else []
-        for marker in (() if self.cfg.action_stopping else ("</expand>", "</answer>")):
-            marker_ids = tok.encode(marker, add_special_tokens=False)
-            if len(marker_ids) == 1 and marker_ids[0] not in eos_ids:
-                eos_ids.append(marker_ids[0])
         generation_kwargs = {}
         boundary = None
-        if self.cfg.action_stopping:
+        if response_grammar is not None:
+            if not eos_ids:
+                raise ValueError("Constrained generation requires a tokenizer EOS token")
+            generation_kwargs["logits_processor"] = [self._grammar_logits_processor(response_grammar, eos_ids)]
+            generation_kwargs["forced_eos_token_id"] = None
+            if self._generation is not None:
+                self._generation["constrained_decoding"] = True
+        elif self.cfg.action_stopping:
             from transformers import StoppingCriteria, StoppingCriteriaList
             from .action_protocol import ActionBoundary
             boundary = ActionBoundary(tok, inputs["input_ids"].shape[1])
@@ -312,6 +349,11 @@ class LLMClient:
                     return torch.tensor([boundary.check(row) for row in input_ids],
                                         dtype=torch.bool, device=input_ids.device)
             generation_kwargs["stopping_criteria"] = StoppingCriteriaList([CompleteActionCriteria()])
+        else:
+            for marker in ("</expand>", "</answer>"):
+                marker_ids = tok.encode(marker, add_special_tokens=False)
+                if len(marker_ids) == 1 and marker_ids[0] not in eos_ids:
+                    eos_ids.append(marker_ids[0])
         started = time.perf_counter()
         try:
             with torch.no_grad():
@@ -360,6 +402,7 @@ class LLMClient:
         """
         self._local_model = model
         self._local_tokenizer = tokenizer
+        self._grammar_compiler = None
         self.cfg.backend = "local"
 
     def runtime_metadata(self) -> dict:

@@ -302,10 +302,10 @@ class DeepPrepProtocolTest(unittest.TestCase):
         self.assertEqual(schema.required_tables, ("main",))
         self.assertEqual(schema.required_columns, ("target",))
 
-    def test_local_backend_requires_released_checkpoint(self):
+    def test_local_backend_requires_checkpoint(self):
         old = os.environ.pop("DEEPPREP_MODEL", None)
         try:
-            with self.assertRaisesRegex(ValueError, "official DeepPrep checkpoint"):
+            with self.assertRaisesRegex(ValueError, "local model checkpoint"):
                 LLMClient(backend="local", model=None)
         finally:
             if old is not None:
@@ -347,21 +347,33 @@ class DeepPrepProtocolTest(unittest.TestCase):
         class FakeLLM:
             def __init__(self):
                 self.responses = iter([
+                    f"<expand>{first}</expand>",
+                    f"<plan>Report success.</plan>\n<execute>\n{first} </execute>",
                     f"<plan>clean</plan><expand>{first}</expand>",
                     f"<plan>encode</plan><expand>{first} --> {second}</expand>",
-                    f"<plan>done</plan><answer>{first} --> {second}</answer>",
+                    '<answer>HandleMV(action="impute", method="mean") --> LabelEncode()</answer>',
+                    f"<answer>{first} --> {second}</answer> trailing prose",
+                    f"<answer>{first} --> {second}</answer><|im_end|>",
                 ])
 
             def chat(self, messages):
                 return next(self.responses)
 
+        sandbox = FakeSandbox()
         result = TreeAgent(
-            FakeLLM(), FakeSandbox(), _ctx(), max_explore_turn=3, verbose=False
+            FakeLLM(), sandbox, _ctx(), max_explore_turn=7, max_err_cnt=6, verbose=False
         ).run()
-        self.assertTrue(result.success)
+        self.assertTrue(result.success, result.transcript)
+        self.assertEqual(result.termination_reason, "model_answer")
+        self.assertEqual(result.n_turns, 7)
+        self.assertEqual(sandbox.counter, 2)
         self.assertEqual([step.op for step in result.pipeline.steps], ["HandleMV", "LabelEncode"])
         environment_turns = [t for t in result.transcript if t["role"] == "environment"]
         self.assertTrue(all("<execute" in turn["content"] for turn in environment_turns))
+        self.assertIn("missing_plan:", environment_turns[0]["content"])
+        self.assertIn("invalid_action_syntax:", environment_turns[1]["content"])
+        self.assertIn("Unknown materialized parent path", environment_turns[-2]["content"])
+        self.assertIn("missing_plan:", environment_turns[-1]["content"])
 
         from baselines.common.budget import BudgetExceededError
 
@@ -389,9 +401,10 @@ class DeepPrepProtocolTest(unittest.TestCase):
         repeated = TreeAgent(
             RepeatLLM(), FakeSandbox(), _ctx(), max_explore_turn=3, verbose=False
         ).run()
-        self.assertTrue(repeated.success)
-        self.assertEqual(repeated.n_turns, 2)
+        self.assertFalse(repeated.success)
+        self.assertEqual(repeated.n_turns, 3)
         self.assertEqual(repeated.n_errors, 0)
+        self.assertIn('Path already materialized', repeated.transcript[-1]['content'])
 
         class AUCEvaluator:
             def __init__(self):
@@ -408,6 +421,7 @@ class DeepPrepProtocolTest(unittest.TestCase):
                     f"{first} --> LabelEncode() </execute>",
                     "HandleMV(method='mean', action='impute') --> LabelEncode() </execute>",
                     f"{first} --> LabelEncode() </execute>",
+                    f"<answer>{first} --> LabelEncode()</answer>",
                 ])
 
             def chat(self, messages):
@@ -416,9 +430,10 @@ class DeepPrepProtocolTest(unittest.TestCase):
         evaluator = AUCEvaluator()
         searched = TreeAgent(
             AUCSearchLLM(), FakeSandbox(), _ctx(), downstream_evaluator=evaluator,
-            max_explore_turn=3, verbose=False,
+            max_explore_turn=4, verbose=False,
         ).run()
         self.assertTrue(searched.success)
+        self.assertEqual(searched.termination_reason, "model_answer")
         self.assertEqual(evaluator.calls, 2)  # Repeated candidate uses cached AUC.
         self.assertEqual(searched.pipeline.steps[0].params['method'], 'mean')
         self.assertEqual(len(searched.solution_attempts), 2)
@@ -459,7 +474,7 @@ class DeepPrepProtocolTest(unittest.TestCase):
         sandbox.execute_chain.return_value = ExecutionResult(True, obs=obs, snapshot=b'child')
         chain = 'CreateSequence(user_col="user_id", item_col="item_id", time_col="timestamp", seq_col="item_history")'
         llm = Mock()
-        llm.chat.side_effect = [chain + ' </execute>', '<answer>' + chain + '</answer>']
+        llm.chat.side_effect = [chain + ' </execute>', f"<answer>{chain}</answer>"]
         evaluator = Mock()
         agent = TreeAgent(llm, sandbox, ctx, model_config=config, downstream_evaluator=evaluator,
                           max_explore_turn=2, verbose=False)

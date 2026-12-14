@@ -17,6 +17,7 @@ networkx
 # Neural models and differentiable baselines
 --extra-index-url https://download.pytorch.org/whl/cu118
 torch
+pytorch-tabnet==4.1.0
 
 # Dataset download helpers
 kaggle

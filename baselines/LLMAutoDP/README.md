@@ -39,7 +39,7 @@ README 根目录还提及 tenrec，但它不在上述 14 个任务清单内。
 
 * 保留：每轮生成多条不同策略、执行下游训练、将整组 fitness 和相对固定起点的
   `fitness - anchor_fitness` 回传给 LLM，迭代后选取已经验证过的最佳策略。
-  默认 6 轮，每轮最多 4 条，允许提前停止；失败候选不会胜出。
+  默认最多 10 次调用。每次非停止回复生成 4 条候选 DAG，允许用空数组提前停止。
 * 起点：从空 Pipeline 自动补全基准要求的必要操作（如编码、缺失处理、连接或序列构造）。
   不读取任务 prepare.yaml。此起点是“无可选操作”，并非原论文的完全未处理文本。
 * 搜索空间：替换为 DPPBench 的共享任务算子；不再是原论文四类文本团队的 65 种组合。
@@ -61,8 +61,11 @@ README 根目录还提及 tenrec，但它不在上述 14 个任务清单内。
 
 ## 使用
 
-依赖沿用仓库 requirements.txt；不需要安装上游 ms-swift/AgentScope/LESS。
-编辑本目录 config.yaml：指定服务支持的 `llm_model`。API 模式沿用根目录 apikeys.json
+默认使用本地 Qwen3-8B、Transformers 和 XGrammar 约束解码。请在实验环境确认
+`from xgrammar.contrib.hf import LogitsProcessor` 可导入。模型输出裸 DAG 数组，程序将其恢复为内部候选组。
+`--llmautodp_model_path` 可以覆盖本地模型路径。
+
+仅在比较旧分组协议时传 `--llmautodp_group_json`。该模式支持 API，沿用根目录 apikeys.json
 （也可通过 DPPBENCH_API_KEYS_PATH 指定文件），格式：
 
 ```json
@@ -77,16 +80,16 @@ README 根目录还提及 tenrec，但它不在上述 14 个任务清单内。
 单任务命令（数据目录应包含 `<task>/data`）：
 
 ```bash
-python scripts/evaluate_baseline.py --baseline LLM-AutoDP-Adapted --data_names default_credit --model LightGBM --data_dir /path/to/datasets --output_dir outputs/autodp --max_evaluations 25 --max_llm_calls 6 --seed 42
+python scripts/evaluate_baseline.py --baseline LLM-AutoDP-Adapted --data_names default_credit --model LightGBM --data_dir /path/to/datasets --output_dir outputs/autodp --max_evaluations 41 --max_llm_calls 10 --seed 42
 ```
 
 全部 14 个任务，分别沿用任务默认模型：
 
 ```bash
-python scripts/evaluate_baseline.py --baseline LLM-AutoDP-Adapted --data_names amazon_beauty,kuairec,movielens,yelp,elliptic_bitcoin,beijing_air_quality,berka,bike_sharing,citibike_jc_hourly,default_credit,fraud_detection,home_credit,nyc_taxi_hourly,polish_bankruptcy --data_dir /path/to/datasets --output_dir outputs/autodp --max_evaluations 25 --max_llm_calls 6 --seed 42
+python scripts/exps/run_llm_all_tasks.py --methods LLM-AutoDP-Adapted --gpus 0 --seeds 42 43 44 --data_dir /path/to/datasets --qwen3_model_path /path/to/Qwen3-8B --output_dir outputs/autodp
 ```
 
-25 次是 1 个起点加 6×4 个候选的上限；重复和无效候选可能减少实际训练次数。
+每个任务和种子最多 1 次 Anchor 评分加 40 次新候选评分。提前停止、候选重复或无效都会减少实际评分次数。
 最终评估按公共 harness 协议执行。和其他方法比较时统一模型、数据划分、LLM、预算及种子。
 结果位于 `outputs/autodp/LLM-AutoDP-Adapted/<task>_<model>/`：best_pipeline.yaml、
 trajectory.json（分组分数和错误）、agent_log.json（对话）、run_summary.json（适配标记）。

@@ -99,7 +99,7 @@ class FeedbackContractTest(unittest.TestCase):
     def test_repeated_success_compacts_only_after_branch_switch_and_can_improve(self):
         changed = BASE + ' --> HashEncode(cols=["brand"])'
         responses = [SEQUENCE + " </execute>", BASE + " </execute>", BASE + " </execute>",
-                     changed + " </execute>", "<answer>" + BASE + "</answer>"]
+                     changed + " </execute>", "<plan>Finish with the materialized path.</plan>\n<answer>" + BASE + "</answer>"]
         agent, evaluator = self.agent(responses, [.6, .7])
         agent.repetition_recovery = True
         seen = []
@@ -140,7 +140,7 @@ class FeedbackContractTest(unittest.TestCase):
 
     def test_explicit_answer_does_not_switch_away_from_selected_state(self):
         agent, evaluator = self.agent([SEQUENCE + " </execute>", BASE + " </execute>",
-                                       "<answer>" + BASE + "</answer>"], [.6])
+                                       "<plan>Finish with the materialized path.</plan>\n<answer>" + BASE + "</answer>"], [.6])
         result = agent.run()
         self.assertEqual(result.termination_reason, "model_answer")
         self.assertEqual(agent.tree.cursor.accumulated_steps[-1].op, "CreateSequence")
@@ -238,7 +238,7 @@ class FeedbackContractTest(unittest.TestCase):
         invalid = BASE + ' --> SelectFeature(cols=["brand"]) </execute>'
         changed = BASE + ' --> HashEncode(cols=["brand"]) </execute>'
         agent, evaluator = self.agent(
-            [SEQUENCE + ' </execute>', invalid, invalid, changed, '<answer>' + BASE + '</answer>'],
+            [SEQUENCE + ' </execute>', invalid, invalid, changed, '<plan>Finish with the materialized path.</plan>\n<answer>' + BASE + '</answer>'],
             [.6, .7])
         seen_messages = []
         responses = list(agent.llm.chat.side_effect)
@@ -333,7 +333,7 @@ class FeedbackContractTest(unittest.TestCase):
         return agent, evaluator
 
     def test_effective_path_observation_and_answer_agree(self):
-        agent, evaluator = self.agent([SEQUENCE + ' </execute>', '<answer>' + BASE + '</answer>'], [.6])
+        agent, evaluator = self.agent([SEQUENCE + ' </execute>', '<plan>Finish with the materialized path.</plan>\n<answer>' + BASE + '</answer>'], [.6])
         result = agent.run()
         self.assertTrue(result.success)
         self.assertEqual(result.termination_reason, 'model_answer')
@@ -357,7 +357,7 @@ class FeedbackContractTest(unittest.TestCase):
     def test_better_extension_preserves_sources_and_survives_answer(self):
         changed = BASE + ' --> HashEncode(cols=["brand"])'
         agent, evaluator = self.agent([SEQUENCE + ' </execute>', changed + ' </execute>',
-                                      '<answer>' + BASE + '</answer>'], [.6, .7])
+                                      '<plan>Finish with the materialized path.</plan>\n<answer>' + BASE + '</answer>'], [.6, .7])
         result = agent.run()
         self.assertIn('HashEncode', result.pipeline.op_names())
         self.assertEqual(evaluator.evaluate_for_agent.call_count, 2)
@@ -370,7 +370,7 @@ class FeedbackContractTest(unittest.TestCase):
     def test_worse_extension_does_not_replace_best(self):
         changed = BASE + ' --> HashEncode(cols=["brand"])'
         agent, _ = self.agent([SEQUENCE + ' </execute>', changed + ' </execute>',
-                               '<answer>' + BASE + '</answer>'], [.6, .5])
+                               '<plan>Finish with the materialized path.</plan>\n<answer>' + BASE + '</answer>'], [.6, .5])
         result = agent.run()
         self.assertNotIn('HashEncode', result.pipeline.op_names())
         self.assertIn('NOT a whitelist', agent.target_schema.render())

@@ -1,4 +1,4 @@
-"""Pure-PyTorch implementations of GCN, GraphSAGE, GAT and a transductive
+"""Pure-PyTorch implementations of GCN, GraphSAGE, GAT, GIN and a transductive
 full-batch training loop. No PyG / DGL dependency.
 """
 
@@ -50,6 +50,14 @@ def _build_undirected(edge_index, num_nodes):
     """Return (src, dst) torch.long for SAGE / GAT (undirected, no self-loop here)."""
     src, dst = _to_undirected(edge_index)
     return torch.from_numpy(src).long(), torch.from_numpy(dst).long()
+
+
+def _build_neighbor_sum_adj(edge_index, num_nodes, device):
+    src, dst = _to_undirected(edge_index)
+    nonself = src != dst
+    indices = torch.from_numpy(np.stack([dst[nonself], src[nonself]])).to(device)
+    weights = torch.ones(indices.size(1), device=device)
+    return torch.sparse_coo_tensor(indices, weights, (num_nodes, num_nodes)).coalesce()
 
 
 # ----------------------------------------------------------------------
@@ -127,6 +135,22 @@ class _GATLayer(nn.Module):
         return out
 
 
+class _GINLayer(nn.Module):
+    """Sum neighbors and learn the weight of the node's own features."""
+
+    def __init__(self, in_dim, out_dim, hidden_dim):
+        super().__init__()
+        self.eps = nn.Parameter(torch.zeros(()))
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, out_dim),
+        )
+
+    def forward(self, x, adjacency):
+        return self.mlp((1 + self.eps) * x + torch.sparse.mm(adjacency, x))
+
+
 # ----------------------------------------------------------------------
 # Models
 # ----------------------------------------------------------------------
@@ -146,6 +170,8 @@ class GNNModel(nn.Module):
                 layers.append(_SAGELayer(din, dout))
             elif model_type == "gat":
                 layers.append(_GATLayer(din, dout, dropout=self.dropout))
+            elif model_type == "gin":
+                layers.append(_GINLayer(din, dout, hidden_dim))
             else:
                 raise ValueError(f"Unknown model_type {model_type}")
         self.layers = nn.ModuleList(layers)
@@ -154,6 +180,8 @@ class GNNModel(nn.Module):
         for i, layer in enumerate(self.layers):
             if isinstance(layer, _GCNLayer):
                 x = layer(x, ctx["A"])
+            elif isinstance(layer, _GINLayer):
+                x = layer(x, ctx["neighbor_sum"])
             else:
                 x = layer(x, ctx["src"], ctx["dst"], ctx["num_nodes"])
             if i < len(self.layers) - 1:
@@ -176,6 +204,11 @@ class GraphSAGE(GNNModel):
 class GAT(GNNModel):
     def __init__(self, in_dim, hidden_dim=64, num_layers=2, dropout=0.5, **kwargs):
         super().__init__(in_dim, hidden_dim, num_layers, dropout, model_type="gat", out_dim=1)
+
+
+class GIN(GNNModel):
+    def __init__(self, in_dim, hidden_dim=64, num_layers=2, dropout=0.5, **kwargs):
+        super().__init__(in_dim, hidden_dim, num_layers, dropout, model_type="gin", out_dim=1)
 
 
 # ----------------------------------------------------------------------
@@ -230,7 +263,7 @@ def train_graph(model, graph, model_params, train_cfg, device=None, evaluate_tes
     """Full-batch transductive training loop.
 
     Args:
-        model: GCN / GraphSAGE / GAT instance.
+        model: GCN / GraphSAGE / GAT / GIN instance.
         graph: dict with keys x, edge_index, y, train_mask, val_mask, test_mask, num_nodes.
         model_params: dict (lr, epochs, weight_decay, seed, ...).
         train_cfg: dict (metrics, ...).
@@ -260,6 +293,8 @@ def train_graph(model, graph, model_params, train_cfg, device=None, evaluate_tes
     ctx = {"num_nodes": num_nodes}
     if any(isinstance(layer, _GCNLayer) for layer in model.layers):
         ctx["A"] = _build_norm_sparse_adj(graph["edge_index"], num_nodes, device)
+    if any(isinstance(layer, _GINLayer) for layer in model.layers):
+        ctx["neighbor_sum"] = _build_neighbor_sum_adj(graph["edge_index"], num_nodes, device)
     if any(isinstance(layer, (_SAGELayer, _GATLayer)) for layer in model.layers):
         src, dst = _build_undirected(graph["edge_index"], num_nodes)
         ctx["src"] = src.to(device)

@@ -1,0 +1,15 @@
+dag:
+  sources:
+  - id: s0
+    table: main
+  ops:
+  - id: o1
+    op: LabelEncode
+    prev: [s0]
+  - id: o2
+    op: HandleMV
+    prev: [o1]
+    params:
+      method: median
+  train:
+    prev: [o2]

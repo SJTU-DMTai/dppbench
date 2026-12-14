@@ -89,10 +89,11 @@ class InputFingerprintTest(unittest.TestCase):
             "model": "LightGBM", "model_params": {"task": "regression"},
             "train": {"metrics": ["rmse"]}}
         model = Model()
+        model.model = object()
         model.fit = Mock(return_value=model)
         fake_models = types.ModuleType("dppbench.models")
         fake_models.LightGBMModel = Mock(return_value=model)
-        for name in ("MLP", "TabTransformer", "FTTransformer", "SAINT"):
+        for name in ("MLP", "TabNet", "TabTransformer", "FTTransformer", "SAINT"):
             setattr(fake_models, name, Mock())
         with patch.dict("sys.modules", {"dppbench.models": fake_models}):
             result = executor._run_tabular_training()

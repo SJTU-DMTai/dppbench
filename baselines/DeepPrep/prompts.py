@@ -4,23 +4,18 @@ from __future__ import annotations
 from typing import Optional
 
 
-# Prefer the released checkpoint's native action format. Mixing its native
-# closing tags with a newly introduced <plan> opening caused plan-only outputs.
 SYSTEM_TREE_SEARCH = """You are DeepPrep, an execution-grounded data-preparation agent.
 Search the materialized tree using only the supplied DPPBench operators.
-Output a brief explanation (at most 80 words), then a concrete FULL ROOT-TO-NODE
-operator chain on its own line, ending with </execute>. Example:
-Clean missing values and encode categorical features.
-HandleMV(method='median', action='impute') --> LabelEncode(cols=None) </execute>
-Do not emit <plan>, Markdown, catalog entries, or invented execution results.
-The environment executes your chain and reports the materialized path.
-To finish, return <answer>EXACT EXISTING MATERIALIZED PATH</answer>.
+For a new proposal, start with one brief <plan>...</plan> (at most 80 words),
+then emit exactly one expansion on its own line. If the chat template
+already started a native <think>...</think> block, use it as the plan.
+The environment executes the proposal and returns observations or errors in
+<execute>...</execute>. The opening <execute> tag belongs to the environment.
+To finish, emit <answer>EXACT EXISTING MATERIALIZED PATH</answer> by itself.
+A plan before a final answer is optional.
 Both answer tags are required; never end a bare chain with </answer>.
-After at least one successful validation score, this action ends autonomous
-search and selects the best evaluated candidate. You may instead continue
-within the fixed budget to test a specific feature/parameter hypothesis.
 Do not use Done() or End() as an operator. There is no minimum pipeline length.
-The <expand>CHAIN</expand> format is also accepted. Never return reasoning alone.
+Never return reasoning alone, Markdown, or catalog entries.
 Copy an existing path exactly before appending operators; do not invent a parent.
 Every mandatory operator must appear, even if you consider it unnecessary.
 Do not reinterpret required_tables or mandatory operators as optional.
@@ -45,6 +40,29 @@ prefer this to enumerating hundreds of columns. Do not encode numeric V* columns
 merely because they exist. Preserve target, identifier, and __split__ columns.
 Examples illustrate syntax, not a fixed solution. Never repeat reasoning or tags.
 """
+
+
+def render_expansion(chain: str, *, action_protocol: bool = False) -> str:
+    if action_protocol:
+        return f"<expand>{chain}</expand>"
+    return f"{chain} </execute>"
+
+
+def render_system_prompt(*, action_protocol: bool = False) -> str:
+    example = render_expansion(
+        "HandleMV(method='median', action='impute') --> LabelEncode(cols=None)",
+        action_protocol=action_protocol,
+    )
+    preference = (
+        "Prefer <expand>CHAIN</expand> for new proposals. End your response immediately after the action."
+        if action_protocol else
+        "Prefer a bare operator chain ending in </execute> for new proposals. "
+        "A complete <expand>CHAIN</expand> is also accepted."
+    )
+    return (
+        f"{SYSTEM_TREE_SEARCH}\n{preference}\n"
+        f"<plan>Impute missing values and encode categorical features.</plan>\n{example}"
+    )
 
 
 def render_user_initial(
@@ -87,8 +105,9 @@ just to match the required-column list.
 - Maximum operators in one <expand>: {max_chain_len}
 - Maximum reasoning turns: {max_explore_turn}
 
-Emit a brief explanation, then the concrete chain ending in </execute>.
-Alternatively emit exactly one <expand> or <answer> action. Never emit only a plan.
+To propose a change, emit one <plan> (or use the native <think> block already
+started by your chat template), then one expansion in the system's preferred format.
+To finish, submit the exact existing pipeline as a standalone <answer>...</answer>.
 """.strip()
 
 
@@ -117,15 +136,18 @@ def render_execute(
     return "\n".join(lines)
 
 
-def render_protocol_error(error: str, turn_left: int) -> str:
+def render_protocol_error(error: str, turn_left: int, *, action_protocol: bool = False) -> str:
+    example = render_expansion("HandleMV(method='median', action='impute')",
+                               action_protocol=action_protocol)
     return (
         '<execute status="FAILED" parent="unchanged">\n'
         f"error: {error}\n"
-        "No tree state was changed. Output a concrete chain ending in </execute>, "
-        "or one <expand> or <answer> action. Reasoning alone is not an action.\n"
+        "No tree state was changed. For an expansion, emit one <plan> (or native <think>) "
+        "followed by one expansion. Reasoning alone is not an action.\n"
         "Keep the plan under 80 words; do not repeat previous reasoning.\n"
-        "Syntax example: HandleMV(method='median', action='impute') </execute>\n"
-        "Answer syntax: <answer>EXACT EXISTING MATERIALIZED PATH</answer>; include both tags.\n"
+        f"Expansion syntax: {example}\n"
+        "Answer syntax: <answer>EXACT EXISTING MATERIALIZED PATH</answer>. "
+        "Include both tags. A standalone answer needs no plan.\n"
         f"turns_left: {max(0, turn_left)}\n"
         "</execute>"
     )
@@ -133,6 +155,8 @@ def render_protocol_error(error: str, turn_left: int) -> str:
 
 __all__ = [
     "SYSTEM_TREE_SEARCH",
+    "render_expansion",
+    "render_system_prompt",
     "render_user_initial",
     "render_execute",
     "render_protocol_error",

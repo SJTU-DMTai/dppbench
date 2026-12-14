@@ -1,14 +1,14 @@
 # DeepPrep Baseline
 
-This adapter runs a released DeepPrep checkpoint with execution-grounded tree
-inference over DPPBench's shared operator space. Model training is intentionally
+This adapter uses local Qwen3-8B for execution-grounded tree inference over
+DPPBench's shared operator space. Model training is intentionally
 out of scope; `rl_trainer.py` remains a non-functional placeholder.
 
 ## Alignment
 
 | Aspect | Implementation |
 |---|---|
-| Model action | Native concrete chain ending in `</execute>`, or one `<expand>` / `<answer>` |
+| Model action | For expansion, the prompt asks for `<plan>` (or native `<think>`) followed by a concrete chain ending in `</execute>` or a tagged `<expand>`. The default prompt prefers the concrete chain, while `action_protocol` prefers `<expand>`. To finish, submit a standalone `<answer>` containing an existing pipeline path. A plan before a final answer is optional. |
 | Environment action | Structured execution feedback; model claims never substitute for real execution |
 | Tree state | Materialized table-set snapshot per node |
 | Tree edge | One successfully executed operator instance |
@@ -33,15 +33,14 @@ is never exposed to the agent.
 
 ## Checkpoint
 
-Set the released checkpoint either in `config.yaml` or through:
+The standalone configuration uses `/mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B`.
+The Python evaluation and batch scripts use `--qwen3_model_path` by default
+for DeepPrep. Pass `--deepprep_model_path` to select a different checkpoint.
+The shell experiment scripts use `QWEN3_MODEL_PATH` unless
+`DEEPPREP_MODEL_PATH` is set.
 
-```bash
-export DEEPPREP_MODEL=/absolute/path/to/the/released/checkpoint
-```
-
-The local loader requires the checkpoint's own tokenizer and `chat_template`.
-It preserves special action tokens during decoding. A base Qwen model or a
-generic OpenAI API model is not treated as an equivalent replacement.
+The local loader requires the checkpoint's tokenizer and `chat_template`.
+It preserves special action tokens during decoding.
 
 Important defaults:
 
@@ -54,8 +53,12 @@ Important defaults:
 | `downstream_feedback` | `true` (sampled validation adaptation) |
 
 Ordinary runs disable the unsuccessful experimental enhancements:
-`repetition_recovery=False`, `action_protocol=False`, `rich_guidance=False`.
+`repetition_recovery=False`, `action_protocol=False`, `action_stopping=False`,
+and `rich_guidance=False`.
 These opt-in implementations remain solely for reproducible ablations.
+Use `--deepprep_action_stopping` to test local generation stopping with the
+default bare-chain prompt. `--deepprep_action_protocol` changes the prompt
+preference independently.
 Strict operator/feature-selection validation, transactional execution,
 materialized-state consistency, candidate archive/input feedback and generation
 diagnostics remain enabled. `strict_response_parse=True` independently masks

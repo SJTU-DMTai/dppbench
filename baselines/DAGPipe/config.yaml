@@ -9,9 +9,7 @@ learning_rate: 0.01
 lambda_dag: 0.1
 lambda_sparse: 0.0001
 patience: 20
-# Same proxy architectures as DiffPrep; DAGPipe keeps joint Adam optimization.
-surrogate_hidden_dim: 32
-rec_emb_dim: 16
+hidden: 64
 # Original RobustScaler can overflow float32 gradients on tied categorical values.
 dtype: float64
 transform_cache_entries: 3

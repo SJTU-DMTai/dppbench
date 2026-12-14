@@ -1,7 +1,7 @@
 import numpy as np
 from sklearn.metrics import (
     roc_auc_score, log_loss, mean_squared_error,
-    mean_absolute_error, r2_score,
+    mean_absolute_error, r2_score, f1_score,
 )
 
 
@@ -40,6 +40,7 @@ class TabularModel:
         metrics = metrics or (["auc"] if self.task == "binary" else ["mse"])
         metric_map = {
             "auc": roc_auc_score,
+            "macro_f1": lambda y, p: f1_score(y, p > 0.5, average="macro"),
             "logloss": log_loss,
             "mse": mean_squared_error,
             "rmse": lambda y, p: float(np.sqrt(mean_squared_error(y, p))),

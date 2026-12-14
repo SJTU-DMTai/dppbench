@@ -15,9 +15,9 @@ BASE_DIR = os.path.join(os.path.dirname(__file__), "..", "dppbench", "tasks")
 
 REC_DATASETS = {"amazon_beauty", "kuairec", "movielens", "yelp", "tenrec"}
 REC_MODELS = {"FNN", "DeepFM", "DIN", "DIEN", "SIM"}
-TABULAR_DEEP_MODELS = {"MLP", "TabTransformer", "FTTransformer", "SAINT"}
+TABULAR_DEEP_MODELS = {"MLP", "TabNet", "TabTransformer", "FTTransformer", "SAINT"}
 SEQUENCE_MODELS = {"LSTM", "GRU", "Transformer"}
-GRAPH_MODELS = {"GCN", "GraphSAGE", "GAT"}
+GRAPH_MODELS = {"GCN", "GraphSAGE", "GAT", "GIN"}
 
 TABULAR_REGISTRY = {
     "home_credit": "dppbench.tasks.home_credit.home_credit_data.HomeCreditData",
@@ -277,7 +277,7 @@ def _load_tabular_class(data_name):
 
 def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
     from dppbench.models import (
-        LightGBMModel, MLP, TabTransformer, FTTransformer, SAINT,
+        LightGBMModel, MLP, TabNet, TabTransformer, FTTransformer, SAINT,
     )
 
     print("=" * 60)
@@ -300,8 +300,9 @@ def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
 
     # GNN branch (graph datasets): bypass tabular split / matrix flow.
     if model_name in GRAPH_MODELS:
-        from dppbench.models import train_graph, GCN, GraphSAGE, GAT
-        MODEL_MAP = {"GCN": GCN, "GraphSAGE": GraphSAGE, "GAT": GAT}
+        import torch
+        from dppbench.models import train_graph, GCN, GraphSAGE, GAT, GIN
+        MODEL_MAP = {"GCN": GCN, "GraphSAGE": GraphSAGE, "GAT": GAT, "GIN": GIN}
         if not hasattr(data, "build_graph"):
             raise ValueError(
                 f"Dataset '{args.data_name}' does not implement build_graph(); "
@@ -312,6 +313,7 @@ def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
                        if k not in ("task", "epochs", "lr", "weight_decay", "seed")}
         print("-" * 60)
         print(f"Training {model_name}...")
+        torch.manual_seed(int(model_params.get("seed", 42)))
         model = MODEL_MAP[model_name](in_dim=graph["x"].shape[1], **ctor_kwargs)
         result = train_graph(model, graph, model_params, train_cfg, device=device)
         val_keys = {"auc", "f1", "f1_threshold", "accuracy", "rmse", "mae", "r2"}
@@ -375,19 +377,14 @@ def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
 
     if model_name in SEQUENCE_MODELS:
         from dppbench.models import LSTMForecaster, GRUForecaster, TransformerForecaster
+        from dppbench.models.tabular_input import sequence_features
         MODEL_MAP = {
             "LSTM": LSTMForecaster,
             "GRU": GRUForecaster,
             "Transformer": TransformerForecaster,
         }
-        # Sequence models expect a pure numeric matrix; coerce remaining object cols.
-        X_train_num = X_train.copy()
-        X_val_num = X_val.copy()
-        for c in cat_cols:
-            X_train_num[c] = pd.to_numeric(X_train_num[c], errors="coerce")
-            X_val_num[c] = pd.to_numeric(X_val_num[c], errors="coerce")
-        X_train_num = X_train_num.fillna(0.0)
-        X_val_num = X_val_num.fillna(0.0)
+        X_train_num, datetime_cols = sequence_features(X_train)
+        X_val_num, _ = sequence_features(X_val, datetime_cols)
         model_params = {**model_params, "device": device}
         model = MODEL_MAP[model_name](**model_params)
         model.fit(X_train_num, y_train, X_val=X_val_num, y_val=y_val)
@@ -396,6 +393,7 @@ def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
     elif model_name in TABULAR_DEEP_MODELS:
         MODEL_MAP = {
             "MLP": MLP,
+            "TabNet": TabNet,
             "TabTransformer": TabTransformer,
             "FTTransformer": FTTransformer,
             "SAINT": SAINT,
@@ -431,11 +429,7 @@ def _train_tabular(args, cfg, pre_process_yaml, device="cpu"):
         X_std = X_std[X_train.columns]
         y_std = std_test_df[target_col].values
         if model_name in SEQUENCE_MODELS:
-            X_std_num = X_std.copy()
-            for c in cat_cols:
-                if c in X_std_num.columns:
-                    X_std_num[c] = pd.to_numeric(X_std_num[c], errors="coerce")
-            X_std_num = X_std_num.fillna(0.0)
+            X_std_num, _ = sequence_features(X_std, datetime_cols)
             std_result = model.evaluate(X_std_num, y_std, metrics=metrics)
         else:
             std_result = model.evaluate(X_std, y_std, metrics=metrics)

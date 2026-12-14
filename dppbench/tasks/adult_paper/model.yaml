@@ -1,0 +1,14 @@
+model: MLP
+model_params:
+  task: binary
+  hidden_units: [128, 64]
+  dropout: 0.0
+  epochs: 200
+  batch_size: 256
+  lr: 0.01
+
+train:
+  val_ratio: 0.2
+  stratify_validation: false
+  metrics: [macro_f1]
+  seed: 0

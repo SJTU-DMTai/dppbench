@@ -49,3 +49,14 @@ model_options:
       epochs: 100
       seed: 42
     train: *elliptic_graph_train
+  GIN:
+    model_params:
+      task: binary
+      hidden_dim: 128
+      num_layers: 2
+      dropout: 0.5
+      lr: 0.005
+      weight_decay: 5.0e-4
+      epochs: 100
+      seed: 42
+    train: *elliptic_graph_train

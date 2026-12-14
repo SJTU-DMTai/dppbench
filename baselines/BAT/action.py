@@ -130,6 +130,10 @@ def _summary_text(ctx: DataContext) -> str:
         expected if len(expected) <= 40
         else f"{len(expected)} columns; first 30={expected[:30]}; full names are in Source Tables"
     )
+    imputation_hint = (
+        "specify scalar columns explicitly for HandleMV"
+        if ctx.task_type == "rec" else "use HandleMV(cols=None) for applicable missing columns"
+    )
     return (
         f"task_type={ctx.task_type} dataset={ctx.data_name}\n"
         f"expected_target_columns={expected_display}\n"
@@ -144,8 +148,8 @@ def _summary_text(ctx: DataContext) -> str:
         f"has_user_df={ctx.has_user_df} has_item_df={ctx.has_item_df} "
         f"aux_dfs={ctx.aux_dfs}"
         "\nFor wide tables, use LabelEncode(cols=None) to encode all object columns, "
-        "and HandleMV(cols=None) for applicable missing columns; do not enumerate "
-        "hundreds of columns. Keep reasoning to one sentence."
+        f"and {imputation_hint}; do not enumerate hundreds of columns. "
+        "Keep reasoning to one sentence."
     )
 
 
@@ -235,6 +239,33 @@ def _previous_pipeline_prompt(chains: list[str]) -> str:
     )
 
 
+def candidate_column_error(steps: list[PipelineStep], ctx: DataContext) -> Optional[str]:
+    """Check known list columns and the target before executing a BAT candidate."""
+    list_cols = set(ctx.list_cols)
+    target_col = ctx.target_col
+    for step in steps:
+        if step.op == "CreateSequence":
+            seq_col = step.params.get("seq_col", "item_id_seq")
+            if isinstance(seq_col, str):
+                list_cols.add(seq_col)
+            continue
+        if step.op not in {"DropColumns", "LabelEncode", "HandleMV"}:
+            continue
+        cols = step.params.get("cols")
+        if isinstance(cols, str):
+            cols = [cols]
+        if not isinstance(cols, (list, tuple)):
+            continue
+        if step.op == "DropColumns":
+            if target_col is not None and target_col in cols:
+                return f"DropColumns cannot remove target column {target_col!r}"
+            continue
+        unsupported = sorted({col for col in cols if isinstance(col, str) and col in list_cols})
+        if unsupported:
+            return f"{step.op} requires scalar columns; remove list-valued columns {unsupported!r} from cols"
+    return None
+
+
 def _score_steps_structurally(
     steps: list[PipelineStep],
     action_ctx: "ActionContext",
@@ -244,6 +275,9 @@ def _score_steps_structurally(
         return list(steps), False, 0.0, (
             f"pipeline length {len(steps)} exceeds {action_ctx.max_chain_len}"
         )
+    column_error = candidate_column_error(steps, action_ctx.ctx)
+    if column_error:
+        return list(steps), False, 0.0, column_error
     pipe = Pipeline(steps=list(steps))
     assign_dag_structure(pipe, action_ctx.ctx, action_ctx.rng)
     report = check_pipeline(pipe, action_ctx.ctx)
@@ -587,7 +621,8 @@ class EndAction(BaseAction):
             parent_action=self,
             depth=parent.depth + 1,
             final_pipeline_steps=list(pipe.steps),
-            exec_error=repair_error or (None if report.valid else "; ".join(report.errors)),
+            exec_error=(repair_error or candidate_column_error(pipe.steps, action_ctx.ctx)
+                        or (None if report.valid else "; ".join(report.errors))),
         )
         child.effective_pipeline = pipe
         child.repair_report = repair

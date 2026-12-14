@@ -978,6 +978,27 @@ class TabularData(BaseData):
         """Dataset-specific schema restoration before frozen-label checks."""
         return df
 
+    def _read_frozen_training(self, path):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Frozen test requires disjoint training artifact: {path}")
+        frame = self._normalize_frozen_frame(pd.read_parquet(path))
+        if "__split__" in frame and not frame["__split__"].eq("train").all():
+            raise ValueError("train_frozen.parquet contains non-training split markers")
+        return frame
+
+    def _finite_frozen_labels(self, frame, split_name):
+        target_col = getattr(self, "target_col", None)
+        if not target_col:
+            return frame
+        if target_col not in frame:
+            raise ValueError(f"{split_name} is missing target column {target_col!r}")
+        labels = pd.to_numeric(frame[target_col], errors="coerce")
+        valid = labels.notna() & np.isfinite(labels)
+        dropped = int((~valid).sum())
+        if dropped:
+            print(f"  [std_test] dropped {dropped} {split_name} rows without a finite {target_col} label")
+        return frame.loc[valid].reset_index(drop=True)
+
     def load_std_test_frozen(self):
         """Replace ``self.train_df`` with the frozen training subset and
         attach the held-out std-test rows (with their original labels)
@@ -999,13 +1020,8 @@ class TabularData(BaseData):
             return False
 
         frozen_path = os.path.join(std_dir, "train_frozen.parquet")
-        if not os.path.exists(frozen_path):
-            raise FileNotFoundError(f"Frozen test requires disjoint training artifact: {frozen_path}")
-        self.train_df = pd.read_parquet(frozen_path)
-
-        std_df = pd.read_parquet(std_test_path).copy()
-        self.train_df = self._normalize_frozen_frame(self.train_df)
-        std_df = self._normalize_frozen_frame(std_df)
+        self.train_df = self._read_frozen_training(frozen_path)
+        std_df = self._normalize_frozen_frame(pd.read_parquet(std_test_path))
 
         # Validate before any sampling/operator can drop or rewrite the ID.
         id_col = getattr(self, "id_col", None)
@@ -1014,28 +1030,9 @@ class TabularData(BaseData):
             std_ids = set(std_df[id_col].dropna().astype(str))
             if train_ids & std_ids:
                 raise ValueError(f"Frozen train/std_test overlap on {id_col!r}")
-        if "__split__" in self.train_df and not self.train_df["__split__"].eq("train").all():
-            raise ValueError("train_frozen.parquet contains non-training split markers")
-
         target_col = getattr(self, "target_col", None)
-        if target_col:
-            def labeled_rows(df, split_name):
-                if target_col not in df.columns:
-                    raise ValueError(
-                        f"{split_name} is missing target column {target_col!r}"
-                    )
-                numeric_target = pd.to_numeric(df[target_col], errors="coerce")
-                valid = numeric_target.notna() & np.isfinite(numeric_target)
-                dropped = int((~valid).sum())
-                if dropped:
-                    print(
-                        f"  [std_test] dropped {dropped} {split_name} rows "
-                        f"without a finite {target_col} label"
-                    )
-                return df.loc[valid].reset_index(drop=True)
-
-            self.train_df = labeled_rows(self.train_df, "frozen-train")
-            std_df = labeled_rows(std_df, "held-out")
+        self.train_df = self._finite_frozen_labels(self.train_df, "frozen-train")
+        std_df = self._finite_frozen_labels(std_df, "held-out")
 
         base = self.train_df.copy()
         if "__split__" not in base.columns:
@@ -1157,7 +1154,16 @@ class TabularData(BaseData):
 
     def run_pre_process(self, yaml_path):
         if not self._has_std_test and not getattr(self, "_skip_std_test_loading", False):
-            self.load_std_test_frozen()
+            if getattr(self, "_search_include_std_test", True):
+                self.load_std_test_frozen()
+            else:
+                directory = self._std_test_dir(getattr(self, "data_dir", None))
+                if directory:
+                    frozen_path = os.path.join(directory, "train_frozen.parquet")
+                    if os.path.isfile(frozen_path) or os.path.isfile(os.path.join(directory, "std_test.parquet")):
+                        self.train_df = self._finite_frozen_labels(
+                            self._read_frozen_training(frozen_path), "frozen-train")
+                        self._skip_std_test_loading = True
         self._prepare_validation()
         with open(yaml_path, "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
@@ -1180,9 +1186,11 @@ class TabularData(BaseData):
             std_test = df[df["__split__"] == "std_test"].drop(columns="__split__").reset_index(drop=True)
             df = df[df["__split__"] != "std_test"].drop(columns="__split__").reset_index(drop=True)
 
+        train_cfg = getattr(self, "model_cfg", {}).get("train", {})
+        stratify = df[self.target_col] if self.target_col and train_cfg.get("stratify_validation", True) else None
         train, val = train_test_split(
             df, test_size=val_ratio, random_state=seed,
-            stratify=df[self.target_col] if self.target_col else None,
+            stratify=stratify,
         )
         train = train.reset_index(drop=True)
         val = val.reset_index(drop=True)

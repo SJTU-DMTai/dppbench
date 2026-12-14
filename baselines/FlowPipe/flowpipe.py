@@ -43,7 +43,7 @@ class FlowPipe:
         self, task_dir: str, data_name: str, data_dir: Optional[str] = None,
         checkpoint_path: Optional[str] = None,
         context_cache_dir: Optional[str] = None,
-        llama_model_path: str = DEFAULT_LLAMA_MODEL_PATH,
+        llama_model_path: Optional[str] = None,
         llm_name: Optional[str] = None, ctx_dim: Optional[int] = None,
         hidden_dim: Optional[int] = None, learning_rate: Optional[float] = None,
         buffer_capacity: Optional[int] = None, failure_weight: Optional[float] = None,
@@ -78,10 +78,7 @@ class FlowPipe:
         self.checkpoint_path = str(value("checkpoint_path", checkpoint_path) or "")
         self.context_cache_dir = str(value("context_cache_dir", context_cache_dir))
         self._explicit_context_cache = context_cache_dir is not None
-        configured_llama_path = cfg.get("llama_model_path")
-        if llama_model_path == DEFAULT_LLAMA_MODEL_PATH and configured_llama_path:
-            llama_model_path = configured_llama_path
-        self.llama_model_path = str(llama_model_path)
+        self.llama_model_path = str(value("llama_model_path", llama_model_path))
         self.llm_name = str(value("llm_name", llm_name))
         self.ctx_dim = int(value("ctx_dim", ctx_dim))
         self.hidden_dim = int(value("hidden_dim", hidden_dim))

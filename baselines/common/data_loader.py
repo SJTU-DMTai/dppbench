@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 DATASET_REGISTRY = {
     # --- tabular binary classification ---------------------------------
+    "adult": ("tabular", "dppbench.tasks.adult.adult_data.AdultData"),
+    "adult_paper": ("tabular", "dppbench.tasks.adult_paper.adult_paper_data.AdultPaperData"),
     "berka": ("tabular", "dppbench.tasks.berka.berka_data.BerkaData"),
     "default_credit": (
         "tabular",

@@ -56,11 +56,16 @@ if _ROOT not in sys.path:
 
 # Reuse the std-test builder and the existing baseline registry so we
 # don't duplicate task lists / baseline configs.
+from scripts import build_std_test as _std_test_builder  # noqa: E402
 from scripts.build_std_test import (  # noqa: E402
     rec_split_method,
     TASK_REGISTRY as STD_TEST_TASKS,
     rec_cold_start_user_filter,
     run_for_task as build_std_test_for_task,
+)
+# Older builders lack this optional default-task exclusion list.
+PAPER_SPLIT_TASKS = getattr(
+    _std_test_builder, "PAPER_SPLIT_TASKS", {"adult_paper", "german_credit_paper"},
 )
 from baselines.common.budget import Budget, budget_scope  # noqa: E402
 from baselines.common.search_cost import SearchCost, search_cost_scope  # noqa: E402
@@ -293,11 +298,12 @@ def parse_args():
     parser.add_argument("--pretrained_checkpoint", default=None, help="Explicit pretrained checkpoint; HAIPipe scorer must be alongside it")
     parser.add_argument("--finetune_frames", type=int, default=None, help="CtxPipe/HAIPipe target interaction budget")
     parser.add_argument("--finetune_epochs", type=int, default=None, help="FlowPipe target fine-tuning epochs")
-    parser.add_argument("--small_n", type=int, default=None, help="Search sample size for CtxPipe/HAIPipe/FlowPipe; 0 uses the full training pool")
+    parser.add_argument("--small_n", type=int, default=None, help="Search sample size for DAGPipe/CtxPipe/HAIPipe/FlowPipe/LLMAutoDP; 0 uses the full training pool")
     parser.add_argument("--fast_train", action=argparse.BooleanOptionalAction, default=None,
                         help="Reduced downstream training during search; does not affect final evaluation")
     parser.add_argument("--context_cache_dir", default=None, help="CtxPipe or FlowPipe embedding cache")
-    parser.add_argument("--final_hpo", action="store_true", help="Tune model learning rate on validation only after pipeline search.")
+    parser.add_argument("--final_hpo", action="store_true",
+                        help="Tune the downstream model on validation with the final pipeline fixed.")
     parser.add_argument("--baseline_config_path", default=None,
                         help="Explicit baseline YAML (e.g. short DAGPipe profiler run).")
     parser.add_argument("--seed", type=int, default=42)
@@ -331,8 +337,8 @@ def parse_args():
     )
     parser.add_argument(
         "--deepprep_model_path", type=str,
-        default="/mnt/sdb/dengjiale/dppbench/llm_ckpt/DeepPrep-Qwen3-8B",
-        help="Released local DeepPrep checkpoint.",
+        default="/mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B",
+        help="Local checkpoint for DeepPrep (Qwen3-8B by default).",
     )
     parser.add_argument(
         "--qwen3_model_path", type=str,
@@ -346,8 +352,35 @@ def parse_args():
             "Useful for CI to ensure std-tests are pre-built."
         ),
     )
+    parser.add_argument("--deepprep_min_unique_evaluations", type=int,
+                        default=os.getenv("DPP_DEEPPREP_MIN_EVALS", "0"),
+                        help="Minimum distinct successful effective pipelines before early exit")
+    parser.add_argument("--llmautodp_guided_search", action="store_true",
+                        default=os.getenv("DPP_AUTODP_GUIDED") == "1",
+                        help="Include feature hints and replacement feedback in normal rounds")
     parser.add_argument("--llmautodp_model_path", default=None,
                         help="Use local LLMAutoDP with this checkpoint instead of its configured API backend")
+    autodp_protocol = parser.add_mutually_exclusive_group()
+    autodp_protocol.add_argument("--llmautodp_dag_lines", action="store_true",
+                                 help="Use independent JSON DAG lines for a protocol ablation")
+    autodp_protocol.add_argument("--llmautodp_constrained_dag_lines", action="store_true",
+                                 help="Use XGrammar-constrained DAG lines for a protocol ablation")
+    autodp_protocol.add_argument("--llmautodp_constrained_dag_array", action="store_true",
+                                 help="Use the default XGrammar-constrained DAG array protocol")
+    autodp_protocol.add_argument("--llmautodp_group_json", action="store_true",
+                                 help="Use the legacy unconstrained grouped JSON protocol")
+    parser.add_argument("--deepprep_action_protocol", action="store_true",
+                        help="Prefer tagged DeepPrep expansions in the prompt")
+    parser.add_argument("--deepprep_action_stopping", action="store_true",
+                        help="Stop local DeepPrep generation at a complete action without changing the prompt")
+    parser.add_argument("--deepprep_repetition_recovery", action="store_true",
+                        default=os.getenv("DPP_DEEPPREP_RECOVERY") == "1",
+                        help="Reset repeated DeepPrep feedback and suggest a distinct experiment")
+    parser.add_argument("--deepprep_rich_guidance", action="store_true",
+                        default=os.getenv("DPP_DEEPPREP_GUIDANCE") == "1",
+                        help="Show bounded training feature profiles and operator conditions to DeepPrep")
+    parser.add_argument("--deepprep_search_only", action="store_true",
+                        help="Run DeepPrep search and write artifacts without final model fitting or test scoring")
     parser.add_argument("--preflight_only", action="store_true",
                         help="Validate frozen test artifacts without running baselines; combine with --skip_build for read-only checks")
     parser.add_argument("--quiet", action="store_true")
@@ -355,7 +388,12 @@ def parse_args():
         "--gpu_id", type=int, default=-1,
         help="GPU index to use (-1 = CPU). Sets CUDA_VISIBLE_DEVICES.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.deepprep_search_only and (
+        args.baseline != "DeepPrep" or args.resume_pipeline or args.final_hpo
+    ):
+        parser.error("--deepprep_search_only requires DeepPrep search without replay or --final_hpo")
+    return args
 
 
 def _resolve_device(gpu_id):
@@ -436,12 +474,29 @@ def _apply_baseline_model_paths(
             path = os.path.join(_ROOT, "ckpts", "Qwen3-8B")
         kwargs["gte_model_path"] = path
     elif baseline_name == "DeepPrep":
+        if getattr(args, "deepprep_min_unique_evaluations", 0):
+            kwargs["min_unique_evaluations"] = args.deepprep_min_unique_evaluations
         kwargs.update({
             "llm_backend": "local",
             "llm_model": args.deepprep_model_path,
+            "action_protocol": getattr(args, "deepprep_action_protocol", False),
+            "action_stopping": getattr(args, "deepprep_action_stopping", False),
+            "repetition_recovery": getattr(args, "deepprep_repetition_recovery", False),
+            "rich_guidance": getattr(args, "deepprep_rich_guidance", False),
         })
-    elif baseline_name == "LLM-AutoDP-Adapted" and getattr(args, "llmautodp_model_path", None):
-        kwargs.update(llm_backend="local", llm_model=args.llmautodp_model_path)
+    elif baseline_name == "LLM-AutoDP-Adapted":
+        if getattr(args, "llmautodp_guided_search", False):
+            kwargs["guided_search"] = True
+        if getattr(args, "llmautodp_model_path", None):
+            kwargs.update(llm_backend="local", llm_model=args.llmautodp_model_path)
+        if getattr(args, "llmautodp_dag_lines", False):
+            kwargs["dag_lines"] = True
+        if getattr(args, "llmautodp_constrained_dag_lines", False):
+            kwargs["constrained_dag_lines"] = True
+        if getattr(args, "llmautodp_constrained_dag_array", False):
+            kwargs["constrained_dag_array"] = True
+        if getattr(args, "llmautodp_group_json", False):
+            kwargs["constrained_dag_array"] = False
     elif baseline_name == "BAT":
         kwargs.update({
             "llm_backend": "local",
@@ -536,10 +591,13 @@ def _run_baseline_and_eval(
         _apply_baseline_model_paths(baseline_name, kwargs, args)
         if baseline_name in {'BAT', 'DeepPrep', 'LLM-AutoDP-Adapted'}:
             kwargs['shared_repair'] = getattr(args, 'shared_repair', False)
-        if baseline_name in {"CtxPipe", "HAIPipe", "FlowPipe"}:
-            if getattr(args, "small_n", None) is not None and args.small_n < 0:
+        small_n = getattr(args, "small_n", None)
+        if baseline_name in {"DAGPipe", "CtxPipe", "HAIPipe", "FlowPipe", "LLM-AutoDP-Adapted"} and small_n is not None:
+            if small_n < 0:
                 raise ValueError("--small_n must be nonnegative")
-            for key in ("training_mode", "pretrained_dir", "pretrained_checkpoint", "finetune_frames", "finetune_epochs", "small_n", "fast_train"):
+            kwargs["small_n"] = small_n
+        if baseline_name in {"CtxPipe", "HAIPipe", "FlowPipe"}:
+            for key in ("training_mode", "pretrained_dir", "pretrained_checkpoint", "finetune_frames", "finetune_epochs", "fast_train"):
                 if getattr(args, key, None) is not None:
                     kwargs[key] = getattr(args, key)
             if not kwargs.get("pretrained_dir"):
@@ -552,6 +610,9 @@ def _run_baseline_and_eval(
         _apply_max_pipeline_len(conf, cls, kwargs, max_pipeline_len)
         if "model_name" in inspect.signature(cls).parameters:
             kwargs["model_name"] = model_name
+        if getattr(args, "deepprep_search_only", False):
+            import torch
+            torch.manual_seed(args.seed)
         t0 = time.time()
         if budget is not None:
             budget.start()
@@ -580,6 +641,25 @@ def _run_baseline_and_eval(
         raise RuntimeError(error)
 
     pipeline_yaml = result.get("best_pipeline_yaml")
+    legality_error = None
+    if baseline_name == "DeepPrep" and result.get("is_legal") is False:
+        details = "; ".join(result.get("check_errors") or ["see agent_log.json"])
+        legality_error = f"DeepPrep produced an invalid final pipeline: {details}"
+    if getattr(args, "deepprep_search_only", False):
+        fitness = result.get("best_fitness")
+        return {
+            "baseline_time_kind": "search_inference",
+            "baseline_search_inference_seconds": construct_time,
+            "budget": search_budget_snapshot,
+            "search_fitness": fitness,
+            "baseline_is_legal": result.get("is_legal"),
+            "error": legality_error or (
+                "DeepPrep search produced no scored legal candidate" if fitness is None else None
+            ),
+            **search_cost.fields(),
+        }
+    if legality_error:
+        raise RuntimeError(legality_error)
     if result.get('diagnostic_only'):
         raise ValueError('Diagnostic-only DAGPipe run ended safely; no final HPO/test was run. '
                          f"Results: {result.get('output_dir')}. Use scripts/profile_dagpipe_performance.py.")
@@ -727,6 +807,8 @@ def _run_baseline_and_eval(
         "final_hpo_seconds": hpo_summary.get("seconds"),
         "final_hpo_best_params": json.dumps(hpo_summary.get("best_params")) if hpo_summary else None,
         "final_hpo_trials": len(hpo_summary.get("trials", [])),
+        "model_parameters": metrics.get("model_parameters"),
+        "model_input_features": metrics.get("model_input_features"),
         "final_val_fitness": float(ev.fitness) if ev.success else None,
         "val_fitness": float(ev.fitness) if ev.success else None,
         "val_metric_name": evaluator.metric_key,
@@ -815,6 +897,7 @@ def _write_csv(rows: list[dict[str, Any]], path: str) -> None:
         "task", "baseline", "model", "output_dir", "max_pipeline_len",
         "pipeline_reused", "pipeline_source", "pipeline_sha256", "rec_protocol",
         "search_fitness", "final_hpo_seconds", "final_hpo_best_params", "final_hpo_trials",
+        "model_parameters", "model_input_features",
         "final_val_fitness", "val_fitness", "std_test_metric_name",
         "val_metric_name", "val_metric",
         "std_test_metric", "std_test_auc", "std_test_inference_seconds",
@@ -874,7 +957,7 @@ def main():
     if args.data_names:
         tasks = [s.strip() for s in args.data_names.split(",") if s.strip()]
     else:
-        tasks = sorted(STD_TEST_TASKS)
+        tasks = sorted(STD_TEST_TASKS.keys() - PAPER_SPLIT_TASKS)
 
     unknown = [t for t in tasks if t not in STD_TEST_TASKS]
     if unknown:

@@ -1,6 +1,6 @@
 # Three training modes; missing pretrained weights are an explicit error.
 training_mode: finetune
-pretrained_dir: checkpoints/pretrained
+pretrained_dir: ckpts/pretrained/seed42_v3_20261026_213243
 pretrained_checkpoint: null
 finetune_frames: 2000
 finetune_epochs: 2
@@ -13,7 +13,7 @@ trajectories_per_epoch: 8
 updates_per_epoch: 1
 trajectory_batch_size: 16
 context_cache_dir: /mnt/sdb/dengjiale/dppbench/output/FlowPipe/context_embeddings
-llama_model_path: /mnt/sdb/dengjiale/dppbench/llm_ckpt/Qwen3-8B
+llama_model_path: ckpts/Qwen3-8B
 llm_name: Qwen3-8B
 ctx_dim: 4096
 hidden_dim: 512
@@ -26,7 +26,7 @@ inference_mode: sample
 inference_top_n: 3
 # DPPBench has four shared operator categories; the logic action is separate.
 max_steps: 4
-small_n: 0
-eval_full: true
+small_n: 3000
+eval_full: false
 seed: 42
 fast_train: true

@@ -87,8 +87,11 @@ end with Terminate.
 For tabular tasks use LabelEncode(cols=None) to cover all object columns;
 partial hand-written lists can leave nonnumeric model inputs. Prefer
 HandleMV(cols=None, method='median', action='impute') for numeric imputation.
-Only use names and keywords in the catalog. Preserve list-valued sequence
-features, and never transform the internal __split__ column.
+Only use names and keywords in the catalog. Never drop the target column.
+Preserve list-valued features, including sequences. For recommendation tasks,
+LabelEncode(cols=None) skips list-valued columns. Explicit cols for LabelEncode
+and HandleMV must contain only scalar columns. Never transform the internal
+__split__ column.
 Every operator listed under mandatory_operators in the dataset description
 must appear in the chain. JoinTable is mandatory whenever a secondary source
 exists, even if its columns are absent from the target schema; the DAG must
@@ -146,8 +149,11 @@ Validation metrics: {downstream_metrics}
 Fix the downstream error as well as schema problems. Encode all object columns
 with LabelEncode(cols=None) when supported; do not enumerate hundreds of names.
 For object-dtype errors, LabelEncode(cols=None) already returns numeric values:
-do not invent a casting operator. Preserve list-valued sequence features;
-never encode sequence lists or the internal __split__ column.
+do not invent a casting operator. Never drop the target column. Preserve all
+list-valued features, including sequences. Explicit cols for LabelEncode and
+HandleMV must contain only scalar columns. For recommendation imputation,
+specify only the scalar columns to fill. Never transform the internal
+__split__ column.
 Exact columns match: {columns_match}
 Target-column recall: {sim}
 Every operator listed under mandatory_operators below must appear in the

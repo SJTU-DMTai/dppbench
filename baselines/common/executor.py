@@ -31,9 +31,9 @@ DEFAULT_FAST_TRAIN_OVERRIDES = {
 }
 
 REC_MODELS = {"FNN", "DeepFM", "DIN", "DIEN", "SIM"}
-TABULAR_DEEP_MODELS = {"MLP", "TabTransformer", "FTTransformer", "SAINT"}
+TABULAR_DEEP_MODELS = {"MLP", "TabNet", "TabTransformer", "FTTransformer", "SAINT"}
 SEQUENCE_MODELS = {"LSTM", "GRU", "Transformer"}
-GRAPH_MODELS = {"GCN", "GraphSAGE", "GAT"}
+GRAPH_MODELS = {"GCN", "GraphSAGE", "GAT", "GIN"}
 
 
 class TrainingExecutor:
@@ -232,17 +232,19 @@ class TrainingExecutor:
 
     def _resolve_model_config(self, cfg):
         cfg = copy.deepcopy(cfg)
-        if self.model_config:
-            return self._merge_model_option(cfg, self.model_name, self.model_config)
-        if not self.model_name:
+        if not self.model_name and not self.model_config:
             return cfg
-        options = cfg.get("model_options") or {}
-        if self.model_name not in options:
+        options = cfg.get("model_options") or {cfg.get("model"): {}}
+        model_name = self.model_name or cfg.get("model")
+        if model_name not in options and not self.model_config:
             raise ValueError(
                 f"Model '{self.model_name}' is not configured for {self.data_name}. "
                 f"Available: {sorted(options) or [cfg.get('model')]}"
             )
-        return self._merge_model_option(cfg, self.model_name, options[self.model_name])
+        cfg = self._merge_model_option(cfg, model_name, options.get(model_name))
+        if self.model_config:
+            cfg = self._merge_model_option(cfg, model_name, self.model_config)
+        return cfg
 
     @staticmethod
     def _merge_model_option(base_cfg, model_name, option_cfg):
@@ -606,7 +608,7 @@ class TrainingExecutor:
 
     def _run_tabular_training(self):
         from dppbench.models import (
-            LightGBMModel, MLP, TabTransformer, FTTransformer, SAINT,
+            LightGBMModel, MLP, TabNet, TabTransformer, FTTransformer, SAINT,
         )
 
         start_time = time.time()
@@ -686,18 +688,14 @@ class TrainingExecutor:
                 from dppbench.models import (
                     LSTMForecaster, GRUForecaster, TransformerForecaster,
                 )
+                from dppbench.models.tabular_input import sequence_features
                 MODEL_MAP = {
                     "LSTM": LSTMForecaster,
                     "GRU": GRUForecaster,
                     "Transformer": TransformerForecaster,
                 }
-                X_train_num = X_train.copy()
-                X_val_num = X_val.copy()
-                for c in cat_cols:
-                    X_train_num[c] = pd.to_numeric(X_train_num[c], errors="coerce")
-                    X_val_num[c] = pd.to_numeric(X_val_num[c], errors="coerce")
-                X_train_num = X_train_num.fillna(0.0)
-                X_val_num = X_val_num.fillna(0.0)
+                X_train_num, datetime_cols = sequence_features(X_train)
+                X_val_num, _ = sequence_features(X_val, datetime_cols)
                 model_params = {**model_params, "device": self.device}
                 model = MODEL_MAP[model_name](**model_params)
                 from baselines.common.search_cost import measured_call
@@ -713,6 +711,7 @@ class TrainingExecutor:
             elif model_name in TABULAR_DEEP_MODELS:
                 MODEL_MAP = {
                     "MLP": MLP,
+                    "TabNet": TabNet,
                     "TabTransformer": TabTransformer,
                     "FTTransformer": FTTransformer,
                     "SAINT": SAINT,
@@ -754,6 +753,12 @@ class TrainingExecutor:
 
             result["success"] = True
             result["metrics"] = dict(val_result)
+            network = getattr(model.model, "network", model.model)
+            result["metrics"]["model_parameters"] = (
+                sum(p.numel() for p in network.parameters() if p.requires_grad)
+                if hasattr(network, "parameters") else None
+            )
+            result["metrics"]["model_input_features"] = int(X_train.shape[1])
 
             std_test_df = splits.get("std_test")
             if self._evaluate_std_test and std_test_df is not None and len(std_test_df) > 0 and target_col in std_test_df.columns:
@@ -765,11 +770,7 @@ class TrainingExecutor:
                 y_std = std_test_df[target_col].values
                 print(f"[model inputs] std_test_sha256={_frame_digest(X_std)}")
                 if eval_use_seq:
-                    X_std_eval = X_std.copy()
-                    for c in cat_cols:
-                        if c in X_std_eval.columns:
-                            X_std_eval[c] = pd.to_numeric(X_std_eval[c], errors="coerce")
-                    X_std_eval = X_std_eval.fillna(0.0)
+                    X_std_eval, _ = sequence_features(X_std, datetime_cols)
                 else:
                     X_std_eval = X_std
                 _t_inf = time.time()
@@ -806,16 +807,9 @@ class TrainingExecutor:
                                          train_weight, val_weight, row_ids)
 
     def _run_graph_training(self):
-        """Train a GNN (GCN / GraphSAGE / GAT) on a node-classification task.
-
-        Std-test evaluation for graph tasks is left as a no-op for now: the
-        std-test rows live in ``data.train_df`` (tagged with
-        ``__split__='std_test'``) but the GNN training path consumes a single
-        full-graph object via ``data.build_graph()``, which already routes
-        labels through its own train/val/test masks. Adding a separate
-        std-test mask requires upstream support that is not in scope here.
-        """
-        from dppbench.models import train_graph, GCN, GraphSAGE, GAT
+        """Train a GNN using the dataset's node-classification masks."""
+        import torch
+        from dppbench.models import train_graph, GCN, GraphSAGE, GAT, GIN
 
         start_time = time.time()
         result = {
@@ -849,7 +843,7 @@ class TrainingExecutor:
                 )
 
             graph = data.build_graph()
-            MODEL_MAP = {"GCN": GCN, "GraphSAGE": GraphSAGE, "GAT": GAT}
+            MODEL_MAP = {"GCN": GCN, "GraphSAGE": GraphSAGE, "GAT": GAT, "GIN": GIN}
             if model_name not in MODEL_MAP:
                 raise ValueError(
                     f"Unsupported graph model '{model_name}' for {self.data_name}; "
@@ -859,6 +853,7 @@ class TrainingExecutor:
                 k: v for k, v in model_params.items()
                 if k not in ("task", "epochs", "lr", "weight_decay", "seed")
             }
+            torch.manual_seed(int(model_params.get("seed", 42)))
             model = MODEL_MAP[model_name](in_dim=graph["x"].shape[1], **ctor_kwargs)
             from baselines.common.search_cost import measured_call
             graph_result = measured_call('downstream_fit.' + model_name, train_graph,
@@ -878,6 +873,10 @@ class TrainingExecutor:
                 if key.startswith("val_")
             }
             result["metrics"] = val_metrics or raw_metrics
+            result["metrics"]["model_parameters"] = sum(
+                p.numel() for p in model.parameters() if p.requires_grad
+            )
+            result["metrics"]["model_input_features"] = int(graph["x"].shape[1])
             if self._evaluate_std_test and val_metrics:
                 for key, value in raw_metrics.items():
                     if key.startswith("std_test_"):
@@ -986,6 +985,11 @@ class TrainingExecutor:
 
             result["success"] = True
             result["metrics"] = self._rec_validation_metrics(history, train_cfg)
+            if not result["metrics"]:
+                raise ValueError("Missing validation metrics; test metrics cannot replace validation fitness")
+            result["metrics"]["model_parameters"] = sum(
+                p.numel() for p in model.parameters() if p.requires_grad
+            )
             from dppbench.rec_protocol import implementation_manifest
             result['metrics']['rec_protocol'] = {'version': VERSION,
                 'implementation_sha256': implementation_manifest()['implementation_sha256'],
